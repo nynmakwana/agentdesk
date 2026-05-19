@@ -1,46 +1,144 @@
-# Getting Started with Create React App
+# AgentDesk 🤖
+### AI-Powered Customer Support Agent for Fortune 500 Companies
 
-This project was bootstrapped with [Create React App](https://github.com/facebook/create-react-app).
+![AgentDesk](https://img.shields.io/badge/Built%20with-Groq%20%2B%20Llama%203.3-purple?style=for-the-badge)
+![React](https://img.shields.io/badge/React-TypeScript-blue?style=for-the-badge)
+![AWS](https://img.shields.io/badge/Deployed%20on-AWS%20Lambda-orange?style=for-the-badge)
 
-## Available Scripts
+> Built as part of the **Salesforce AI Builder Program** application. AgentDesk is a production-deployed AI agent that handles real customer support workflows using multi-step reasoning, live tool calls, and real-time escalation logic.
 
-In the project directory, you can run:
+---
 
-### `npm start`
+## 🎯 What it does
 
-Runs the app in the development mode.\
-Open [http://localhost:3000](http://localhost:3000) to view it in the browser.
+AgentDesk is an AI support agent embedded inside a Fortune 500 e-commerce company (Apex Retail). It doesn't just respond — it **takes action**:
 
-The page will reload if you make edits.\
-You will also see any lint errors in the console.
+- 📦 **Tracks orders** in real-time by calling a CRM lookup tool
+- 📚 **Searches a knowledge base** to answer questions about returns, shipping, and warranties
+- 🚨 **Escalates to a human agent** when a customer is frustrated or the issue is too complex
+- 🔍 **Shows its reasoning live** — every tool call is visible in real-time in the Agent Trace panel
 
-### `npm test`
+---
 
-Launches the test runner in the interactive watch mode.\
-See the section about [running tests](https://facebook.github.io/create-react-app/docs/running-tests) for more information.
+## 🧠 Architecture
 
-### `npm run build`
+```
+User Message
+     │
+     ▼
+React Frontend (TypeScript)
+     │
+     ▼
+Groq API (Llama 3.3 70B) ◄──── System Prompt + Tool Definitions
+     │
+     ├──► lookup_order()          ← CRM simulation
+     ├──► search_knowledge_base() ← Help article search
+     └──► escalate_to_human()     ← Ticket creation
+     │
+     ▼
+Final Response + Tool Trace
+     │
+     ▼
+AWS Lambda + API Gateway (Production)
+```
 
-Builds the app for production to the `build` folder.\
-It correctly bundles React in production mode and optimizes the build for the best performance.
+---
 
-The build is minified and the filenames include the hashes.\
-Your app is ready to be deployed!
+## 🛠️ Tech Stack
 
-See the section about [deployment](https://facebook.github.io/create-react-app/docs/deployment) for more information.
+| Layer | Technology |
+|---|---|
+| Frontend | React + TypeScript + Tailwind CSS |
+| AI Model | Llama 3.3 70B via Groq API |
+| Agent Tools | Custom function calling with real-time trace |
+| Backend | AWS Lambda + API Gateway |
+| Infrastructure | AWS CDK (Infrastructure as Code) |
+| Deployment | AWS Amplify (Frontend) |
 
-### `npm run eject`
+---
 
-**Note: this is a one-way operation. Once you `eject`, you can’t go back!**
+## ✨ Key Features
 
-If you aren’t satisfied with the build tool and configuration choices, you can `eject` at any time. This command will remove the single build dependency from your project.
+- **Multi-step agent loop** — the model reasons, calls tools, observes results, and reasons again before responding
+- **Live reasoning trace** — right panel shows every tool call with input/output as it happens
+- **Suggested questions** — one-click demo flows for showcasing to stakeholders
+- **Error handling + retry** — production-grade resilience with timeout detection
+- **Fully deployed** — live public URL, not just a local demo
 
-Instead, it will copy all the configuration files and the transitive dependencies (webpack, Babel, ESLint, etc) right into your project so you have full control over them. All of the commands except `eject` will still work, but they will point to the copied scripts so you can tweak them. At this point you’re on your own.
+---
 
-You don’t have to ever use `eject`. The curated feature set is suitable for small and middle deployments, and you shouldn’t feel obligated to use this feature. However we understand that this tool wouldn’t be useful if you couldn’t customize it when you are ready for it.
+## 🚀 Getting Started
 
-## Learn More
+### Prerequisites
+- Node.js v18+
+- Groq API key (free at [console.groq.com](https://console.groq.com))
 
-You can learn more in the [Create React App documentation](https://facebook.github.io/create-react-app/docs/getting-started).
+### Local Development
 
-To learn React, check out the [React documentation](https://reactjs.org/).
+```bash
+# Clone the repo
+git clone https://github.com/YOUR_USERNAME/agentdesk.git
+cd agentdesk
+
+# Install dependencies
+npm install
+
+# Add your API key
+echo "REACT_APP_GROQ_API_KEY=your_key_here" > .env
+
+# Start the app
+npm start
+```
+
+App runs at `http://localhost:3000`
+
+---
+
+## 🧪 Try These Prompts
+
+| Prompt | Tool Triggered |
+|---|---|
+| `"Where is my order ORD-001?"` | `lookup_order` |
+| `"What is your return policy?"` | `search_knowledge_base` |
+| `"I am very frustrated, my name is John"` | `escalate_to_human` |
+
+---
+
+## 📁 Project Structure
+
+```
+agentdesk/
+├── src/
+│   ├── agent/
+│   │   ├── groqAgent.ts       ← Agent loop + tool calling logic
+│   │   └── tools.ts           ← Tool implementations
+│   ├── components/
+│   │   ├── Chat.tsx           ← Main chat UI
+│   │   └── ToolTrace.tsx      ← Live reasoning trace panel
+│   ├── types/
+│   │   └── index.ts           ← TypeScript interfaces
+│   └── App.tsx
+├── infrastructure/
+│   ├── lambda/
+│   │   └── index.js           ← AWS Lambda handler
+│   ├── lib/
+│   │   └── agentdesk-stack.ts ← CDK infrastructure stack
+│   └── bin/
+│       └── agentdesk.ts       ← CDK entry point
+└── README.md
+```
+
+---
+
+## 🔧 Agent Tool Definitions
+
+```typescript
+// Tool 1 — Order lookup
+lookup_order(orderId: string): OrderStatus
+
+// Tool 2 — Knowledge base search  
+search_knowledge_base(query: string): Article
+
+// Tool 3 — Human escalation
+escalate_to_human(reason: string, customerName: string): TicketConfirmation
+```
