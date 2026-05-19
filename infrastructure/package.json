@@ -1,0 +1,17 @@
+{
+    "name": "agentdesk-infrastructure",
+    "version": "0.1.0",
+    "scripts": {
+      "build": "tsc",
+      "deploy": "cdk deploy"
+    },
+    "dependencies": {
+      "aws-cdk-lib": "^2.0.0",
+      "constructs": "^10.0.0"
+    },
+    "devDependencies": {
+      "typescript": "^5.0.0",
+      "aws-cdk": "^2.0.0",
+      "@types/node": "^18.0.0"
+    }
+  }
