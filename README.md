@@ -5,7 +5,7 @@
 ![React](https://img.shields.io/badge/React-TypeScript-blue?style=for-the-badge)
 ![AWS](https://img.shields.io/badge/Deployed%20on-AWS%20Lambda-orange?style=for-the-badge)
 
-> Built as part of the **Salesforce AI Builder Program** application. AgentDesk is a production-deployed AI agent that handles real customer support workflows using multi-step reasoning, live tool calls, and real-time escalation logic.
+> AgentDesk is a production-deployed AI agent that handles real customer support workflows using multi-step reasoning, live tool calls, and real-time escalation logic.
 
 ---
 
