@@ -9,6 +9,8 @@
 ![Groq](https://img.shields.io/badge/LLM-Groq%20%2B%20gpt--oss--120b-purple?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
 
+**Live Demo:** [https://agentdesk.amplify.app](https://agentdesk.amplify.app)
+
 AgentDesk is a full-stack AI customer support demo for **NAYAN's Project Retail** (a fictional demo e-commerce store). It executes multi-step tool calling server-side via Groq (`openai/gpt-oss-120b`) while keeping API credentials out of the browser and surfacing every tool call, latency metric, and token count in a live reasoning trace panel.
 
 ---
