@@ -1,0 +1,123 @@
+import * as path from "path";
+import * as cdk from "aws-cdk-lib";
+import * as apigatewayv2 from "aws-cdk-lib/aws-apigatewayv2";
+import * as integrations from "aws-cdk-lib/aws-apigatewayv2-integrations";
+import * as lambda from "aws-cdk-lib/aws-lambda";
+import * as logs from "aws-cdk-lib/aws-logs";
+import { Construct } from "constructs";
+
+export interface AgentdeskStackProps extends cdk.StackProps {
+  /** Allowed browser origins for CORS (set ALLOWED_ORIGIN in production). */
+  allowedOrigins?: string[];
+  /** Groq model ID used by the support agent Lambda. */
+  groqModel?: string;
+}
+
+export class AgentdeskStack extends cdk.Stack {
+  public readonly apiUrl: string;
+
+  constructor(scope: Construct, id: string, props: AgentdeskStackProps = {}) {
+    super(scope, id, props);
+
+    const allowedOrigins = props.allowedOrigins?.length
+      ? props.allowedOrigins
+      : ["*"];
+    const groqModel = props.groqModel || "openai/gpt-oss-120b";
+    const groqApiKey = process.env.GROQ_API_KEY || "";
+
+    const logGroup = new logs.LogGroup(this, "AgentHandlerLogGroup", {
+      retention: logs.RetentionDays.TWO_WEEKS,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
+    const agentHandler = new lambda.Function(this, "AgentHandler", {
+      runtime: lambda.Runtime.NODEJS_22_X,
+      handler: "index.handler",
+      code: lambda.Code.fromAsset(path.join(__dirname, "../lambda")),
+      timeout: cdk.Duration.seconds(30),
+      memorySize: 256,
+      logGroup,
+      environment: {
+        GROQ_API_KEY: groqApiKey,
+        GROQ_MODEL: groqModel,
+        ALLOWED_ORIGIN: allowedOrigins.join(","),
+        MAX_AGENT_ITERATIONS: "5",
+        SUPABASE_URL: process.env.SUPABASE_URL || "",
+        SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY || "",
+      },
+      description: "AgentDesk AI customer support agent handler (Groq + tool calling)",
+    });
+
+    const httpApi = new apigatewayv2.HttpApi(this, "AgentdeskHttpApi", {
+      apiName: "agentdesk-api",
+      description: "Public HTTP API for AgentDesk customer support agent",
+      corsPreflight: {
+        allowOrigins: allowedOrigins,
+        allowMethods: [
+          apigatewayv2.CorsHttpMethod.POST,
+          apigatewayv2.CorsHttpMethod.GET,
+          apigatewayv2.CorsHttpMethod.PATCH,
+          apigatewayv2.CorsHttpMethod.OPTIONS,
+        ],
+        allowHeaders: ["Content-Type"],
+        maxAge: cdk.Duration.hours(1),
+      },
+    });
+
+    const lambdaIntegration = new integrations.HttpLambdaIntegration(
+      "AgentHandlerIntegration",
+      agentHandler
+    );
+
+    httpApi.addRoutes({
+      path: "/chat",
+      methods: [apigatewayv2.HttpMethod.POST],
+      integration: lambdaIntegration,
+    });
+
+    httpApi.addRoutes({
+      path: "/health",
+      methods: [apigatewayv2.HttpMethod.GET],
+      integration: lambdaIntegration,
+    });
+
+    httpApi.addRoutes({
+      path: "/tickets",
+      methods: [apigatewayv2.HttpMethod.GET],
+      integration: lambdaIntegration,
+    });
+
+    httpApi.addRoutes({
+      path: "/tickets/{ticketId}",
+      methods: [apigatewayv2.HttpMethod.PATCH],
+      integration: lambdaIntegration,
+    });
+
+    // Apply conservative default throttling to protect API credits.
+    const defaultStage = httpApi.defaultStage?.node
+      .defaultChild as apigatewayv2.CfnStage | undefined;
+    if (defaultStage) {
+      defaultStage.defaultRouteSettings = {
+        throttlingRateLimit: 10,
+        throttlingBurstLimit: 20,
+      };
+    }
+
+    this.apiUrl = httpApi.url || "";
+
+    new cdk.CfnOutput(this, "ApiUrl", {
+      value: this.apiUrl,
+      description: "Base URL for the AgentDesk HTTP API",
+    });
+
+    new cdk.CfnOutput(this, "ChatEndpoint", {
+      value: `${this.apiUrl}chat`,
+      description: "POST endpoint for the AgentDesk chat agent (set as VITE_API_URL base)",
+    });
+
+    new cdk.CfnOutput(this, "HealthEndpoint", {
+      value: `${this.apiUrl}health`,
+      description: "GET health check endpoint",
+    });
+  }
+}

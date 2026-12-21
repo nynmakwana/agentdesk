@@ -1,17 +1,23 @@
 {
-    "name": "agentdesk-infrastructure",
-    "version": "0.1.0",
-    "scripts": {
-      "build": "tsc",
-      "deploy": "cdk deploy"
-    },
-    "dependencies": {
-      "aws-cdk-lib": "^2.0.0",
-      "constructs": "^10.0.0"
-    },
-    "devDependencies": {
-      "typescript": "^5.0.0",
-      "aws-cdk": "^2.0.0",
-      "@types/node": "^18.0.0"
-    }
+  "name": "agentdesk-infrastructure",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "prepare:lambda": "npm --prefix lambda install --omit=dev",
+    "synth": "npm run prepare:lambda && cdk synth",
+    "deploy": "npm run prepare:lambda && cdk deploy",
+    "destroy": "cdk destroy"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.170.0",
+    "constructs": "^10.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "aws-cdk": "^2.170.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.7.2"
   }
+}

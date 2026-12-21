@@ -1,0 +1,9 @@
+{
+  "name": "agentdesk-lambda",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.js",
+  "dependencies": {
+    "groq-sdk": "^1.2.0"
+  }
+}

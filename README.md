@@ -1,144 +1,247 @@
-# AgentDesk 🤖
-### AI-Powered Customer Support Agent for Fortune 500 Companies
+# AgentDesk
 
-![AgentDesk](https://img.shields.io/badge/Built%20with-Groq%20%2B%20Llama%203.3-purple?style=for-the-badge)
-![React](https://img.shields.io/badge/React-TypeScript-blue?style=for-the-badge)
-![AWS](https://img.shields.io/badge/Deployed%20on-AWS%20Lambda-orange?style=for-the-badge)
+**AI-Powered Customer Support Agent with Live Tool-Calling Trace**
 
-> AgentDesk is a production-deployed AI agent that handles real customer support workflows using multi-step reasoning, live tool calls, and real-time escalation logic.
+![React](https://img.shields.io/badge/React-19-blue?style=flat-square)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178c6?style=flat-square)
+![Vite](https://img.shields.io/badge/Vite-6-646cff?style=flat-square)
+![AWS CDK](https://img.shields.io/badge/AWS-Lambda%20%2B%20API%20Gateway-orange?style=flat-square)
+![Groq](https://img.shields.io/badge/LLM-Groq%20%2B%20gpt--oss--120b-purple?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
 
----
-
-## 🎯 What it does
-
-AgentDesk is an AI support agent embedded inside a Fortune 500 e-commerce company (Apex Retail). It doesn't just respond — it **takes action**:
-
-- 📦 **Tracks orders** in real-time by calling a CRM lookup tool
-- 📚 **Searches a knowledge base** to answer questions about returns, shipping, and warranties
-- 🚨 **Escalates to a human agent** when a customer is frustrated or the issue is too complex
-- 🔍 **Shows its reasoning live** — every tool call is visible in real-time in the Agent Trace panel
+AgentDesk is a full-stack AI customer support demo for **NAYAN's Project Retail** (a fictional demo e-commerce store). It executes multi-step tool calling server-side via Groq (`openai/gpt-oss-120b`) while keeping API credentials out of the browser and surfacing every tool call, latency metric, and token count in a live reasoning trace panel.
 
 ---
 
-## 🧠 Architecture
+## Key Features
 
+- **Server-side agent execution** — Groq API key stays strictly in Node/AWS Lambda (never bundled into client JavaScript)
+- **Single source of truth** — local `npm run dev` runs the exact same Lambda handler (`infrastructure/lambda/index.js`) through a Vite middleware proxy
+- **Multi-turn conversation memory** — sends sanitized conversation history (up to 10 recent turns) so follow-up questions keep context
+- **Safe, bounded tool-calling loop** — capped at `MAX_AGENT_ITERATIONS` (default `5`), with strict input validation, safe JSON parsing, and unknown-tool fallbacks
+- **Turn-grouped reasoning trace** — inspects tool inputs, pretty-printed JSON outputs, status badges, per-tool duration, copy button, and cumulative token usage
+- **Human-in-the-loop Support Queue** — live **Support Queue** tab backed by Supabase `public.tickets` with priority, SLA window, linked `order_id`, and status transitions (`open` → `in_progress` → `resolved` → `closed`)
+- **PII-redacted audit trail** — every tool call logs duration, status, redacted inputs, and output summary to `public.tool_audit_logs`
+- **Multi-model eval harness** — 12 golden test cases across order lookup, policy grounding, escalation, multi-turn memory, and adversarial prompt injection (`npm run eval`, report in [EVALS.md](EVALS.md))
+- **Safe Markdown rendering** — zero-dependency XSS-safe renderer for bold, italic, inline code, links, and lists (no `dangerouslySetInnerHTML`)
+- **Resilient chat UX** — responsive split layout, `AbortController` timeouts, non-duplicating retry, IME-safe `Enter` handling, and one-click `New Chat` reset
+- **Production-ready AWS CDK stack** — HTTP API v2, Lambda (Node 22), CloudWatch 14-day log retention, configurable CORS allowlist, and conservative stage throttling
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  U[Customer Browser] -->|POST /chat + history| UI[React + TypeScript + Vite]
+  UI -->|Production: VITE_API_URL| APIGW[AWS API Gateway HTTP API v2]
+  UI -->|Local Dev: /api/chat| MW[Vite Dev Middleware]
+  APIGW --> L[AWS Lambda: infrastructure/lambda/index.js]
+  MW --> L
+  L <-->|Tool calling loop| G[Groq API - openai/gpt-oss-120b]
+  L --> T1[lookup_order]
+  L --> T2[search_knowledge_base]
+  L --> T3[escalate_to_human]
+  T1 & T2 & T3 --> DB[(Supabase PostgreSQL + RLS)]
+  DB --> Q[Support Queue UI: GET/PATCH /tickets]
+  DB --> AL[tool_audit_logs - PII Redacted]
 ```
-User Message
-     │
-     ▼
-React Frontend (TypeScript)
-     │
-     ▼
-Groq API (Llama 3.3 70B) ◄──── System Prompt + Tool Definitions
-     │
-     ├──► lookup_order()          ← CRM simulation
-     ├──► search_knowledge_base() ← Help article search
-     └──► escalate_to_human()     ← Ticket creation
-     │
-     ▼
-Final Response + Tool Trace
-     │
-     ▼
-AWS Lambda + API Gateway (Production)
-```
 
 ---
 
-## 🛠️ Tech Stack
+## Tech Stack
 
 | Layer | Technology |
-|---|---|
-| Frontend | React + TypeScript + Tailwind CSS |
-| AI Model | Llama 3.3 70B via Groq API |
-| Agent Tools | Custom function calling with real-time trace |
-| Backend | AWS Lambda + API Gateway |
-| Infrastructure | AWS CDK (Infrastructure as Code) |
-| Deployment | AWS Amplify (Frontend) |
+| --- | --- |
+| Frontend | React 19, TypeScript 5.7, Tailwind CSS, Vite 6 |
+| AI Runtime | Groq SDK (`openai/gpt-oss-120b` default, configurable via `GROQ_MODEL`) |
+| Backend | Node.js 22 AWS Lambda (HTTP API v2 & REST API v1 compatible) |
+| Infrastructure | AWS CDK v2 (API Gateway HTTP API, Lambda, CloudWatch Logs) |
+| Testing | Vitest, React Testing Library, jsdom |
+| CI | GitHub Actions (typecheck, tests, build for frontend & infra) |
 
 ---
 
-## ✨ Key Features
-
-- **Multi-step agent loop** — the model reasons, calls tools, observes results, and reasons again before responding
-- **Live reasoning trace** — right panel shows every tool call with input/output as it happens
-- **Suggested questions** — one-click demo flows for showcasing to stakeholders
-- **Error handling + retry** — production-grade resilience with timeout detection
-- **Fully deployed** — live public URL, not just a local demo
-
----
-
-## 🚀 Getting Started
+## Getting Started
 
 ### Prerequisites
-- Node.js v18+
-- Groq API key (free at [console.groq.com](https://console.groq.com))
+
+- **Node.js 20+** (22 recommended)
+- A **Groq API key** from [console.groq.com](https://console.groq.com)
 
 ### Local Development
 
 ```bash
-# Clone the repo
-git clone https://github.com/YOUR_USERNAME/agentdesk.git
+git clone https://github.com/nynmakwana/agentdesk.git
 cd agentdesk
 
-# Install dependencies
 npm install
+cp .env.example .env
+# Edit .env and set GROQ_API_KEY=your_key_here
 
-# Add your API key
-echo "REACT_APP_GROQ_API_KEY=your_key_here" > .env
-
-# Start the app
-npm start
+npm run dev
 ```
 
-App runs at `http://localhost:3000`
+Open `http://localhost:5173`. Requests to `/api/chat` and `/api/health` are handled directly by `infrastructure/lambda/index.js` on the dev server — no separate terminal needed and no API key exposed to the browser.
+
+### Scripts
+
+| Command | Description |
+| --- | --- |
+| `npm run dev` | Start Vite dev server with local Lambda API proxy |
+| `npm run typecheck` | Run TypeScript type checks |
+| `npm test` | Run Vitest unit & component tests |
+| `npm run build` | Typecheck and build production frontend into `dist/` |
+| `npm run preview` | Preview the built frontend locally |
 
 ---
 
-## 🧪 Try These Prompts
+## Try These Prompts
 
 | Prompt | Tool Triggered |
-|---|---|
+| --- | --- |
 | `"Where is my order ORD-001?"` | `lookup_order` |
-| `"What is your return policy?"` | `search_knowledge_base` |
-| `"I am very frustrated, my name is John"` | `escalate_to_human` |
+| `"My item arrived broken — can I get a refund or replacement?"` | `search_knowledge_base` |
+| `"I am very frustrated and need help with ORD-004, my name is John"` | `lookup_order` + `escalate_to_human` |
+
+Available demo order IDs: `ORD-001` (Shipped), `ORD-002` (Processing), `ORD-003` (Delivered), `ORD-004` (Delayed), `ORD-005` (Cancelled).
 
 ---
 
-## 📁 Project Structure
+## API Contract
 
+### `GET /health`
+
+```json
+{
+  "status": "ok",
+  "model": "openai/gpt-oss-120b",
+  "configured": true
+}
 ```
+
+### `POST /chat`
+
+Request:
+
+```json
+{
+  "message": "Where is my order ORD-001?",
+  "history": [
+    { "role": "user", "content": "Hi" },
+    { "role": "assistant", "content": "Hello! How can I help?" }
+  ]
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "message": "Your MacBook Pro 14\" (ORD-001) has shipped via UPS...",
+  "toolCalls": [
+    {
+      "id": "call_abc123",
+      "toolName": "lookup_order",
+      "input": { "orderId": "ORD-001" },
+      "output": "{\"found\":true,\"orderId\":\"ORD-001\",\"status\":\"Shipped\",...}",
+      "status": "done",
+      "durationMs": 1
+    }
+  ],
+  "usage": { "promptTokens": 420, "completionTokens": 68, "totalTokens": 488 },
+  "model": "openai/gpt-oss-120b",
+  "latencyMs": 740
+}
+```
+
+---
+
+### `GET /tickets` & `PATCH /tickets/{ticketId}`
+
+Lists recent escalated tickets from `public.tickets` and transitions ticket status (`open`, `in_progress`, `resolved`, `closed`) for the Support Queue UI.
+
+---
+
+## Evaluation & Production Rollout
+
+See [EVALS.md](EVALS.md) for the full multi-model benchmark (`npm run eval`):
+
+| Model | Pass Rate | Unthrottled Latency | Avg Tokens / Turn |
+| --- | --- | --- | --- |
+| `openai/gpt-oss-120b` | **11/12 (91.7%)** | **749 ms** | 1,638 |
+| `openai/gpt-oss-20b` | **11/12 (91.7%)** | **752 ms** | **1,534** (-6.3%) |
+
+**Enterprise rollout design:**
+1. **Phase 1 — Shadow mode:** Run AgentDesk alongside human agents, compare tool calls against human actions, review `tool_audit_logs` weekly.
+2. **Phase 2 — Assisted handoff:** Route policy/order lookups automatically; escalate refunds, delays, and frustrated customers into the `Support Queue`.
+3. **Phase 3 — Guardrailed autonomy:** Gate rollout on eval pass-rate thresholds in CI, provisioned TPM limits (avoiding free-tier rate-limit backoff observed in evals), and instant `GROQ_MODEL` / kill-switch env overrides.
+
+---
+
+## Deploying to AWS
+
+```bash
+cd infrastructure
+npm install
+
+export GROQ_API_KEY="your_groq_api_key"
+export ALLOWED_ORIGIN="https://your-frontend-domain.com"
+
+npx cdk bootstrap   # first time per AWS account/region
+npm run deploy
+```
+
+Copy the `ApiUrl` output from CDK and set `VITE_API_URL` in your frontend host (e.g. AWS Amplify, Vercel, Netlify, or S3 + CloudFront).
+
+> **Note:** Demo orders, knowledge base articles, and escalation tickets in `infrastructure/lambda/tools.js` use in-memory data so the stack stays zero-cost to run. Replace `ORDERS`, `KNOWLEDGE_BASE`, and `tickets` with DynamoDB / your CRM / a vector store for production workloads.
+
+---
+
+## Project Structure
+
+```text
 agentdesk/
-├── src/
-│   ├── agent/
-│   │   ├── groqAgent.ts       ← Agent loop + tool calling logic
-│   │   └── tools.ts           ← Tool implementations
-│   ├── components/
-│   │   ├── Chat.tsx           ← Main chat UI
-│   │   └── ToolTrace.tsx      ← Live reasoning trace panel
-│   ├── types/
-│   │   └── index.ts           ← TypeScript interfaces
-│   └── App.tsx
+├── .github/
+│   ├── workflows/ci.yml           # Frontend + CDK CI pipeline
+│   ├── dependabot.yml
+│   └── pull_request_template.md
 ├── infrastructure/
+│   ├── bin/agentdesk.ts           # CDK app entry point
+│   ├── lib/agentdesk-stack.ts     # API Gateway HTTP API v2 + Lambda stack
 │   ├── lambda/
-│   │   └── index.js           ← AWS Lambda handler
-│   ├── lib/
-│   │   └── agentdesk-stack.ts ← CDK infrastructure stack
-│   └── bin/
-│       └── agentdesk.ts       ← CDK entry point
-└── README.md
+│   │   ├── index.js               # Hardened Lambda handler & agent loop
+│   │   ├── tools.js               # Orders, scored KB search, escalation tickets
+│   │   └── package.json           # Lambda runtime dependency (groq-sdk)
+│   ├── cdk.json
+│   ├── package.json
+│   └── tsconfig.json
+├── public/
+│   └── manifest.json
+├── src/
+│   ├── __tests__/
+│   │   ├── Chat.test.tsx          # Chat UI & retry/history tests
+│   │   ├── ToolTrace.test.tsx     # Reasoning trace panel tests
+│   │   └── backend.test.ts        # Tools & Lambda handler tests
+│   ├── agent/client.ts            # Frontend API client with AbortController
+│   ├── components/
+│   │   ├── Chat.tsx               # Responsive chat UI
+│   │   └── ToolTrace.tsx          # Turn-grouped tool trace panel
+│   ├── test/setup.ts
+│   ├── types/index.ts
+│   ├── App.tsx
+│   ├── index.css
+│   └── main.tsx
+├── .env.example
+├── index.html
+├── LICENSE
+├── tailwind.config.js
+├── tsconfig.json
+└── vite.config.ts
 ```
 
 ---
 
-## 🔧 Agent Tool Definitions
+## License
 
-```typescript
-// Tool 1 — Order lookup
-lookup_order(orderId: string): OrderStatus
-
-// Tool 2 — Knowledge base search  
-search_knowledge_base(query: string): Article
-
-// Tool 3 — Human escalation
-escalate_to_human(reason: string, customerName: string): TicketConfirmation
-```
+MIT — see [LICENSE](LICENSE).
