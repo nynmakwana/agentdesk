@@ -38,7 +38,7 @@ export class AgentdeskStack extends cdk.Stack {
     });
 
     const agentHandler = new lambda.Function(this, "AgentHandler", {
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       handler: "index.handler",
       code: lambda.Code.fromAsset(path.join(__dirname, "../lambda")),
       timeout: cdk.Duration.seconds(30),

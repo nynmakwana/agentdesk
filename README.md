@@ -27,7 +27,7 @@ AgentDesk is a full-stack AI customer support demo for **NAYAN's Project Retail*
 - **Multi-model eval harness** — 12 golden test cases across order lookup, policy grounding, escalation, multi-turn memory, and adversarial prompt injection (`npm run eval`, report in [EVALS.md](EVALS.md))
 - **Safe Markdown rendering** — zero-dependency XSS-safe renderer for bold, italic, inline code, links, and lists (no `dangerouslySetInnerHTML`)
 - **Resilient chat UX** — responsive split layout, `AbortController` timeouts, non-duplicating retry, IME-safe `Enter` handling, and one-click `New Chat` reset
-- **Production-ready AWS CDK stack** — HTTP API v2, Lambda (Node 22), CloudWatch 14-day log retention, configurable CORS allowlist, and conservative stage throttling
+- **Production-ready AWS CDK stack** — HTTP API v2, Lambda (Node 24), CloudWatch 14-day log retention, configurable CORS allowlist, and conservative stage throttling
 
 ---
 
@@ -59,7 +59,7 @@ flowchart LR
 | --- | --- |
 | Frontend | React 19, TypeScript 5.7, Tailwind CSS, Vite 6 |
 | AI Runtime | Pluggable adapter: Groq SDK (default, `GROQ_MODEL`) or Anthropic Claude SDK (`LLM_PROVIDER=anthropic`, `ANTHROPIC_MODEL`) |
-| Backend | Node.js 22 AWS Lambda (HTTP API v2 & REST API v1 compatible) |
+| Backend | Node.js 24 AWS Lambda (HTTP API v2 & REST API v1 compatible) |
 | Infrastructure | AWS CDK v2 (API Gateway HTTP API, Lambda, CloudWatch Logs) |
 | Testing | Vitest, React Testing Library, jsdom |
 | CI | GitHub Actions (typecheck, tests, build for frontend & infra) |
