@@ -30,6 +30,7 @@ export interface AgentResponse {
   message: string;
   toolCalls: Omit<ToolCall, "turnId">[];
   usage?: TokenUsage;
+  provider?: "groq" | "anthropic" | string;
   model?: string;
   latencyMs?: number;
   maxIterationsReached?: boolean;

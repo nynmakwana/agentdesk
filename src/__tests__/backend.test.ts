@@ -5,24 +5,36 @@ const require = createRequire(import.meta.url);
 const tools = require("../../infrastructure/lambda/tools.js");
 const lambda = require("../../infrastructure/lambda/index.js");
 
-const originalSupabaseUrl = process.env.SUPABASE_URL;
-const originalSupabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const ENV_KEYS = [
+  "SUPABASE_URL",
+  "SUPABASE_SERVICE_ROLE_KEY",
+  "LLM_PROVIDER",
+  "GROQ_API_KEY",
+  "GROQ_MODEL",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_MODEL",
+] as const;
+
+const savedEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {
+  for (const key of ENV_KEYS) {
+    savedEnv[key] = process.env[key];
+  }
   delete process.env.SUPABASE_URL;
   delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  delete process.env.LLM_PROVIDER;
+  delete process.env.GROQ_MODEL;
+  delete process.env.ANTHROPIC_MODEL;
 });
 
 afterEach(() => {
-  if (originalSupabaseUrl === undefined) {
-    delete process.env.SUPABASE_URL;
-  } else {
-    process.env.SUPABASE_URL = originalSupabaseUrl;
-  }
-  if (originalSupabaseKey === undefined) {
-    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
-  } else {
-    process.env.SUPABASE_SERVICE_ROLE_KEY = originalSupabaseKey;
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = savedEnv[key];
+    }
   }
 });
 
@@ -295,5 +307,217 @@ describe("Lambda agent loop & handler", () => {
       rawPath: "/chat",
     });
     expect(methodNotAllowedRes.statusCode).toBe(405);
+  });
+});
+
+describe("Anthropic Claude provider adapter", () => {
+  it("converts tool definitions into Anthropic input_schema format", () => {
+    const converted = tools.toAnthropicTools();
+    expect(converted).toHaveLength(tools.toolDefinitions.length);
+    for (const tool of converted) {
+      expect(typeof tool.name).toBe("string");
+      expect(typeof tool.description).toBe("string");
+      expect(tool.input_schema).toBeDefined();
+      expect(tool.input_schema.type).toBe("object");
+      expect(tool.parameters).toBeUndefined();
+    }
+  });
+
+  it("executes multi-step tool_use -> tool_result loop and accumulates tokens", async () => {
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        content: [
+          { type: "text", text: "Let me look up that order." },
+          {
+            type: "tool_use",
+            id: "toolu_1",
+            name: "lookup_order",
+            input: { orderId: "ORD-001" },
+          },
+        ],
+        usage: { input_tokens: 120, output_tokens: 35 },
+      })
+      .mockResolvedValueOnce({
+        content: [
+          { type: "text", text: "Your MacBook Pro (ORD-001) has shipped." },
+        ],
+        usage: { input_tokens: 210, output_tokens: 25 },
+      });
+
+    const result = await lambda.runAgentTurn(
+      { message: "Where is ORD-001?", history: [] },
+      {
+        provider: "anthropic",
+        model: "claude-sonnet-5-6",
+        client: { messages: { create } },
+      }
+    );
+
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(result.provider).toBe("anthropic");
+    expect(result.model).toBe("claude-sonnet-5-6");
+    expect(result.message).toBe("Your MacBook Pro (ORD-001) has shipped.");
+    expect(result.toolCalls).toHaveLength(1);
+    expect(result.toolCalls[0].toolName).toBe("lookup_order");
+    expect(result.toolCalls[0].status).toBe("done");
+    expect(result.usage).toEqual({
+      promptTokens: 330,
+      completionTokens: 60,
+      totalTokens: 390,
+    });
+
+    const secondCallArgs = create.mock.calls[1][0];
+    expect(secondCallArgs.tools).toEqual(tools.anthropicToolDefinitions);
+    expect(secondCallArgs.messages[1].role).toBe("assistant");
+    expect(secondCallArgs.messages[2]).toMatchObject({
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "toolu_1",
+          is_error: false,
+        },
+      ],
+    });
+  });
+
+  it("handles malformed input and unknown tools safely on Anthropic path", async () => {
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        content: [
+          {
+            type: "tool_use",
+            id: "toolu_bad",
+            name: "lookup_order",
+            input: "{not-json",
+          },
+          {
+            type: "tool_use",
+            id: "toolu_unknown",
+            name: "mystery_tool",
+            input: {},
+          },
+        ],
+        usage: { input_tokens: 40, output_tokens: 10 },
+      })
+      .mockResolvedValueOnce({
+        content: [
+          { type: "text", text: "Please provide a valid order ID." },
+        ],
+        usage: { input_tokens: 55, output_tokens: 12 },
+      });
+
+    const result = await lambda.runAgentTurn(
+      { message: "Check my order" },
+      {
+        provider: "anthropic",
+        client: { messages: { create } },
+      }
+    );
+
+    expect(result.toolCalls).toHaveLength(2);
+    expect(result.toolCalls[0].status).toBe("error");
+    expect(result.toolCalls[1].status).toBe("error");
+    expect(JSON.parse(result.toolCalls[1].output).error).toMatch(/Unknown tool/i);
+
+    const followUp = create.mock.calls[1][0].messages[2];
+    expect(followUp.content[0].is_error).toBe(true);
+    expect(followUp.content[1].is_error).toBe(true);
+    expect(result.message).toMatch(/valid order ID/i);
+  });
+
+  it("stops runaway Anthropic tool loops when maxIterations is reached", async () => {
+    const create = vi.fn().mockResolvedValue({
+      content: [
+        {
+          type: "tool_use",
+          id: "toolu_loop",
+          name: "lookup_order",
+          input: { orderId: "ORD-001" },
+        },
+      ],
+      usage: { input_tokens: 20, output_tokens: 5 },
+    });
+
+    const result = await lambda.runAgentTurn(
+      { message: "Loop test" },
+      {
+        provider: "anthropic",
+        client: { messages: { create } },
+        maxIterations: 2,
+      }
+    );
+
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(result.provider).toBe("anthropic");
+    expect(result.maxIterationsReached).toBe(true);
+  });
+
+  it("routes LLM_PROVIDER=anthropic and returns 503 when ANTHROPIC_API_KEY is missing", async () => {
+    process.env.LLM_PROVIDER = "anthropic";
+    delete process.env.ANTHROPIC_API_KEY;
+
+    const chatRes = await lambda.handler({
+      requestContext: { http: { method: "POST" } },
+      rawPath: "/chat",
+      body: JSON.stringify({ message: "Hi" }),
+    });
+    expect(chatRes.statusCode).toBe(503);
+    expect(JSON.parse(chatRes.body).error).toMatch(/ANTHROPIC_API_KEY/);
+  });
+
+  it("reports active provider, model, and configured state on GET /health", async () => {
+    process.env.GROQ_API_KEY = "test-groq-key";
+    const groqHealth = await lambda.handler({
+      requestContext: { http: { method: "GET" } },
+      rawPath: "/health",
+    });
+    expect(groqHealth.statusCode).toBe(200);
+    expect(JSON.parse(groqHealth.body)).toMatchObject({
+      status: "ok",
+      provider: "groq",
+      model: lambda.DEFAULT_MODEL,
+      configured: true,
+    });
+
+    process.env.LLM_PROVIDER = "anthropic";
+    delete process.env.ANTHROPIC_API_KEY;
+    const anthropicMissing = await lambda.handler({
+      requestContext: { http: { method: "GET" } },
+      rawPath: "/health",
+    });
+    expect(anthropicMissing.statusCode).toBe(200);
+    expect(JSON.parse(anthropicMissing.body)).toMatchObject({
+      status: "ok",
+      provider: "anthropic",
+      model: lambda.DEFAULT_ANTHROPIC_MODEL,
+      configured: false,
+    });
+
+    process.env.ANTHROPIC_API_KEY = "test-anthropic-key";
+    process.env.ANTHROPIC_MODEL = "claude-haiku-5-5";
+    const anthropicReady = await lambda.handler({
+      requestContext: { http: { method: "GET" } },
+      rawPath: "/health",
+    });
+    expect(anthropicReady.statusCode).toBe(200);
+    expect(JSON.parse(anthropicReady.body)).toMatchObject({
+      status: "ok",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+      configured: true,
+    });
+  });
+
+  it("rejects unsupported LLM_PROVIDER values with 400", async () => {
+    process.env.LLM_PROVIDER = "unknown-provider";
+    const healthRes = await lambda.handler({
+      requestContext: { http: { method: "GET" } },
+      rawPath: "/health",
+    });
+    expect(healthRes.statusCode).toBe(400);
+    expect(JSON.parse(healthRes.body).error).toMatch(/Unsupported LLM_PROVIDER/i);
   });
 });

@@ -38,11 +38,18 @@ Run timestamp: `2026-12-21` (Groq free tier, `evals/results.json`)
 ## Running Evals Locally
 
 ```bash
-# Run default comparison (gpt-oss-120b vs gpt-oss-20b)
+# Run default Groq comparison (groq:openai/gpt-oss-120b vs groq:openai/gpt-oss-20b)
 npm run eval
 
-# Evaluate a specific model list
+# Compare across providers using provider:model prefixes
+node evals/run.js groq:openai/gpt-oss-120b anthropic:claude-sonnet-5-6
+
+# Evaluate specific Groq models (unprefixed model IDs default to groq)
 node evals/run.js openai/gpt-oss-120b qwen/qwen3.8-27b
 ```
+
+If `ANTHROPIC_API_KEY` is not set, any `anthropic:*` targets are skipped cleanly with a log message while remaining targets still run. In-memory tools are always forced during evals so production Supabase tables are never modified.
+
+No Anthropic benchmark numbers are recorded above yet — run the cross-provider command with `ANTHROPIC_API_KEY` configured to append real results to `evals/results.json`.
 
 See [evals/dataset.json](evals/dataset.json) for all test cases and [evals/run.js](evals/run.js) for the deterministic grader.

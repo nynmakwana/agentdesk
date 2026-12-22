@@ -9,8 +9,12 @@ import { Construct } from "constructs";
 export interface AgentdeskStackProps extends cdk.StackProps {
   /** Allowed browser origins for CORS (set ALLOWED_ORIGIN in production). */
   allowedOrigins?: string[];
-  /** Groq model ID used by the support agent Lambda. */
+  /** Active LLM provider ("groq" | "anthropic"). Defaults to "groq". */
+  llmProvider?: string;
+  /** Groq model ID used when LLM_PROVIDER=groq. */
   groqModel?: string;
+  /** Anthropic Claude model ID used when LLM_PROVIDER=anthropic. */
+  anthropicModel?: string;
 }
 
 export class AgentdeskStack extends cdk.Stack {
@@ -22,8 +26,11 @@ export class AgentdeskStack extends cdk.Stack {
     const allowedOrigins = props.allowedOrigins?.length
       ? props.allowedOrigins
       : ["*"];
+    const llmProvider = props.llmProvider || "groq";
     const groqModel = props.groqModel || "openai/gpt-oss-120b";
     const groqApiKey = process.env.GROQ_API_KEY || "";
+    const anthropicModel = props.anthropicModel || "claude-sonnet-5-6";
+    const anthropicApiKey = process.env.ANTHROPIC_API_KEY || "";
 
     const logGroup = new logs.LogGroup(this, "AgentHandlerLogGroup", {
       retention: logs.RetentionDays.TWO_WEEKS,
@@ -38,14 +45,18 @@ export class AgentdeskStack extends cdk.Stack {
       memorySize: 256,
       logGroup,
       environment: {
+        LLM_PROVIDER: llmProvider,
         GROQ_API_KEY: groqApiKey,
         GROQ_MODEL: groqModel,
+        ANTHROPIC_API_KEY: anthropicApiKey,
+        ANTHROPIC_MODEL: anthropicModel,
         ALLOWED_ORIGIN: allowedOrigins.join(","),
         MAX_AGENT_ITERATIONS: "5",
         SUPABASE_URL: process.env.SUPABASE_URL || "",
         SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY || "",
       },
-      description: "AgentDesk AI customer support agent handler (Groq + tool calling)",
+      description:
+        "AgentDesk AI customer support agent handler (Groq / Anthropic Claude + tool calling)",
     });
 
     const httpApi = new apigatewayv2.HttpApi(this, "AgentdeskHttpApi", {

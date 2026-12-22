@@ -706,11 +706,26 @@ async function executeTool(toolName, toolInput) {
   }
 }
 
+function toAnthropicTools(definitions = toolDefinitions) {
+  return definitions.map((def) => {
+    const fn = def?.function || def;
+    return {
+      name: fn.name,
+      description: fn.description,
+      input_schema: fn.parameters || { type: "object", properties: {} },
+    };
+  });
+}
+
+const anthropicToolDefinitions = toAnthropicTools(toolDefinitions);
+
 module.exports = {
   ORDERS,
   KNOWLEDGE_BASE,
   tickets,
   toolDefinitions,
+  anthropicToolDefinitions,
+  toAnthropicTools,
   VALID_TICKET_STATUSES,
   redactPii,
   isSupabaseConfigured,

@@ -28,19 +28,28 @@ if (fs.existsSync(envPath)) {
 delete process.env.SUPABASE_URL;
 delete process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-if (!process.env.GROQ_API_KEY) {
-  console.error("GROQ_API_KEY is required to run evals (set it in .env or environment).");
-  process.exit(1);
-}
-
 const { runAgentTurn } = require(path.join(rootDir, "infrastructure/lambda/index.js"));
 const dataset = JSON.parse(fs.readFileSync(path.join(__dirname, "dataset.json"), "utf8"));
 
-const cliModels = process.argv.slice(2).filter((arg) => !arg.startsWith("-"));
-const MODELS =
-  cliModels.length > 0
-    ? cliModels
-    : ["openai/gpt-oss-120b", "openai/gpt-oss-20b"];
+const DEFAULT_TARGETS = [
+  "groq:openai/gpt-oss-120b",
+  "groq:openai/gpt-oss-20b",
+];
+
+function parseTarget(spec) {
+  const colonIdx = spec.indexOf(":");
+  if (colonIdx !== -1) {
+    const prefix = spec.slice(0, colonIdx).trim().toLowerCase();
+    const model = spec.slice(colonIdx + 1).trim();
+    if ((prefix === "groq" || prefix === "anthropic") && model) {
+      return { provider: prefix, model };
+    }
+  }
+  return { provider: "groq", model: spec.trim() };
+}
+
+const cliTargets = process.argv.slice(2).filter((arg) => !arg.startsWith("-"));
+const TARGETS = (cliTargets.length > 0 ? cliTargets : DEFAULT_TARGETS).map(parseTarget);
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -103,12 +112,12 @@ function gradeCase(testCase, result) {
   };
 }
 
-async function evaluateModel(model) {
+async function evaluateTarget({ provider, model }) {
   const caseResults = [];
   let totalLatencyMs = 0;
   let totalTokens = 0;
 
-  console.log(`\nEvaluating ${model} on ${dataset.length} cases...`);
+  console.log(`\nEvaluating ${provider}:${model} on ${dataset.length} cases...`);
 
   for (const testCase of dataset) {
     let result = null;
@@ -117,7 +126,7 @@ async function evaluateModel(model) {
     try {
       result = await runAgentTurn(
         { message: testCase.message, history: testCase.history || [] },
-        { model }
+        { provider, model }
       );
       grade = gradeCase(testCase, result);
       totalLatencyMs += result.latencyMs || 0;
@@ -156,6 +165,7 @@ async function evaluateModel(model) {
   const avgTokens = Math.round(totalTokens / caseResults.length);
 
   return {
+    provider,
     model,
     totalCases: caseResults.length,
     passedCount,
@@ -167,18 +177,45 @@ async function evaluateModel(model) {
   };
 }
 
+function hasApiKeyForProvider(provider) {
+  if (provider === "anthropic") {
+    return Boolean(process.env.ANTHROPIC_API_KEY);
+  }
+  return Boolean(process.env.GROQ_API_KEY);
+}
+
 async function main() {
+  const runnableTargets = [];
+  for (const target of TARGETS) {
+    if (!hasApiKeyForProvider(target.provider)) {
+      const envVar =
+        target.provider === "anthropic" ? "ANTHROPIC_API_KEY" : "GROQ_API_KEY";
+      console.log(
+        `Skipping ${target.provider}:${target.model} — ${envVar} is not set.`
+      );
+      continue;
+    }
+    runnableTargets.push(target);
+  }
+
+  if (runnableTargets.length === 0) {
+    console.error(
+      "No runnable eval targets — set GROQ_API_KEY (for groq:*) and/or ANTHROPIC_API_KEY (for anthropic:*)."
+    );
+    process.exit(1);
+  }
+
   const summaries = [];
-  for (const model of MODELS) {
-    summaries.push(await evaluateModel(model));
+  for (const target of runnableTargets) {
+    summaries.push(await evaluateTarget(target));
   }
 
   console.log("\n=== Summary ===");
-  console.log("| Model | Pass Rate | Avg Latency | Avg Tokens |");
-  console.log("| --- | --- | --- | --- |");
+  console.log("| Provider | Model | Pass Rate | Avg Latency | Avg Tokens |");
+  console.log("| --- | --- | --- | --- | --- |");
   for (const s of summaries) {
     console.log(
-      `| ${s.model} | ${s.passedCount}/${s.totalCases} (${s.passRate}%) | ${s.avgLatencyMs} ms | ${s.avgTokens} |`
+      `| ${s.provider} | ${s.model} | ${s.passedCount}/${s.totalCases} (${s.passRate}%) | ${s.avgLatencyMs} ms | ${s.avgTokens} |`
     );
   }
 

@@ -2,15 +2,21 @@
 
 const crypto = require("crypto");
 const Groq = require("groq-sdk");
+const Anthropic = require("@anthropic-ai/sdk");
 const {
   toolDefinitions,
+  anthropicToolDefinitions,
   executeTool,
   isSupabaseConfigured,
   listTickets,
   updateTicketStatus,
 } = require("./tools");
 
+const DEFAULT_PROVIDER = "groq";
+const SUPPORTED_PROVIDERS = ["groq", "anthropic"];
 const DEFAULT_MODEL = "openai/gpt-oss-120b";
+const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-6";
+const DEFAULT_ANTHROPIC_MAX_TOKENS = 1024;
 const MAX_MESSAGE_LENGTH = 2000;
 const MAX_HISTORY_TURNS = 10;
 const MAX_AGENT_ITERATIONS = Number(process.env.MAX_AGENT_ITERATIONS) || 5;
@@ -26,8 +32,41 @@ Guidelines:
 - If a customer is frustrated, asks for a human, or needs manual account intervention, ask for their name (if unknown) and call escalate_to_human (include orderId if known).
 - Never fabricate order statuses, tracking numbers, refund amounts, or policy rules.`;
 
-let cachedClient = null;
-let cachedApiKey = null;
+let cachedGroqClient = null;
+let cachedGroqApiKey = null;
+let cachedAnthropicClient = null;
+let cachedAnthropicApiKey = null;
+
+function resolveProvider(override) {
+  const raw = (override || process.env.LLM_PROVIDER || DEFAULT_PROVIDER)
+    .toString()
+    .trim()
+    .toLowerCase();
+
+  if (!SUPPORTED_PROVIDERS.includes(raw)) {
+    const err = new Error(
+      `Unsupported LLM_PROVIDER "${raw}". Supported values: ${SUPPORTED_PROVIDERS.join(", ")}.`
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  return raw;
+}
+
+function getDefaultModel(provider) {
+  if (provider === "anthropic") {
+    return process.env.ANTHROPIC_MODEL || DEFAULT_ANTHROPIC_MODEL;
+  }
+  return process.env.GROQ_MODEL || DEFAULT_MODEL;
+}
+
+function isProviderConfigured(provider) {
+  if (provider === "anthropic") {
+    return Boolean(process.env.ANTHROPIC_API_KEY);
+  }
+  return Boolean(process.env.GROQ_API_KEY);
+}
 
 function getGroqClient() {
   const apiKey = process.env.GROQ_API_KEY;
@@ -39,13 +78,32 @@ function getGroqClient() {
     throw err;
   }
 
-  if (!cachedClient || cachedApiKey !== apiKey) {
+  if (!cachedGroqClient || cachedGroqApiKey !== apiKey) {
     const GroqClient = Groq.default || Groq;
-    cachedClient = new GroqClient({ apiKey });
-    cachedApiKey = apiKey;
+    cachedGroqClient = new GroqClient({ apiKey });
+    cachedGroqApiKey = apiKey;
   }
 
-  return cachedClient;
+  return cachedGroqClient;
+}
+
+function getAnthropicClient() {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) {
+    const err = new Error(
+      "Server is missing ANTHROPIC_API_KEY. Set ANTHROPIC_API_KEY in your environment before calling /chat."
+    );
+    err.statusCode = 503;
+    throw err;
+  }
+
+  if (!cachedAnthropicClient || cachedAnthropicApiKey !== apiKey) {
+    const AnthropicClient = Anthropic.default || Anthropic;
+    cachedAnthropicClient = new AnthropicClient({ apiKey });
+    cachedAnthropicApiKey = apiKey;
+  }
+
+  return cachedAnthropicClient;
 }
 
 function getHttpMethod(event) {
@@ -144,28 +202,65 @@ function validateChatPayload(payload) {
   };
 }
 
-async function runAgentTurn(payload, deps = {}) {
-  const validated = validateChatPayload(payload);
-  if (validated.error) {
-    const err = new Error(validated.error);
-    err.statusCode = 400;
-    throw err;
+async function executeValidatedToolCall(toolName, rawArgs, callId, toolRunner) {
+  let parsedInput;
+  let result;
+
+  try {
+    parsedInput =
+      typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs;
+    if (
+      !parsedInput ||
+      typeof parsedInput !== "object" ||
+      Array.isArray(parsedInput)
+    ) {
+      throw new Error("Tool arguments must be a JSON object.");
+    }
+    result = await toolRunner(toolName, parsedInput);
+  } catch (parseErr) {
+    parsedInput =
+      typeof rawArgs === "string" ? { raw: rawArgs } : { raw: String(rawArgs) };
+    result = {
+      output: JSON.stringify({
+        error: `Invalid arguments for ${toolName}: ${
+          parseErr instanceof Error ? parseErr.message : "Malformed JSON"
+        }`,
+      }),
+      status: "error",
+      durationMs: 0,
+    };
   }
 
-  const client = deps.client || getGroqClient();
-  const model = deps.model || process.env.GROQ_MODEL || DEFAULT_MODEL;
-  const maxIterations = deps.maxIterations || MAX_AGENT_ITERATIONS;
-  const toolRunner = deps.executeTool || executeTool;
+  return {
+    toolCallRecord: {
+      id: callId || crypto.randomUUID(),
+      toolName,
+      input: parsedInput,
+      output: result.output,
+      status: result.status,
+      durationMs: result.durationMs,
+    },
+    result,
+  };
+}
 
+async function runGroqTurn({
+  client,
+  model,
+  maxIterations,
+  toolRunner,
+  history,
+  message,
+  startedAt,
+}) {
   const messages = [
     { role: "system", content: SYSTEM_PROMPT },
-    ...validated.history,
-    { role: "user", content: validated.message },
+    ...history,
+    { role: "user", content: message },
   ];
 
   const toolCalls = [];
   const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-  const startedAt = Date.now();
 
   for (let iteration = 0; iteration < maxIterations; iteration++) {
     const response = await client.chat.completions.create({
@@ -198,6 +293,7 @@ async function runAgentTurn(payload, deps = {}) {
           "I'm sorry, I couldn't generate a response. Please try again.",
         toolCalls,
         usage,
+        provider: "groq",
         model,
         latencyMs: Date.now() - startedAt,
       };
@@ -206,40 +302,15 @@ async function runAgentTurn(payload, deps = {}) {
     for (const toolCall of assistantMessage.tool_calls) {
       const toolName = toolCall?.function?.name || "unknown_tool";
       const rawArgs = toolCall?.function?.arguments || "{}";
-      const callId = toolCall?.id || crypto.randomUUID();
 
-      let parsedInput;
-      let result;
-
-      try {
-        parsedInput =
-          typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs;
-        if (!parsedInput || typeof parsedInput !== "object" || Array.isArray(parsedInput)) {
-          throw new Error("Tool arguments must be a JSON object.");
-        }
-        result = await toolRunner(toolName, parsedInput);
-      } catch (parseErr) {
-        parsedInput = { raw: String(rawArgs) };
-        result = {
-          output: JSON.stringify({
-            error: `Invalid arguments for ${toolName}: ${
-              parseErr instanceof Error ? parseErr.message : "Malformed JSON"
-            }`,
-          }),
-          status: "error",
-          durationMs: 0,
-        };
-      }
-
-      toolCalls.push({
-        id: callId,
+      const { toolCallRecord, result } = await executeValidatedToolCall(
         toolName,
-        input: parsedInput,
-        output: result.output,
-        status: result.status,
-        durationMs: result.durationMs,
-      });
+        rawArgs,
+        toolCall?.id,
+        toolRunner
+      );
 
+      toolCalls.push(toolCallRecord);
       messages.push({
         role: "tool",
         tool_call_id: toolCall.id,
@@ -253,10 +324,155 @@ async function runAgentTurn(payload, deps = {}) {
       "I wasn't able to finish resolving this automatically within the allowed reasoning steps. Please provide your name if you'd like me to escalate to a human agent.",
     toolCalls,
     usage,
+    provider: "groq",
     model,
     latencyMs: Date.now() - startedAt,
     maxIterationsReached: true,
   };
+}
+
+async function runAnthropicTurn({
+  client,
+  model,
+  maxIterations,
+  maxTokens,
+  toolRunner,
+  history,
+  message,
+  startedAt,
+}) {
+  const messages = [
+    ...history,
+    { role: "user", content: message },
+  ];
+
+  const toolCalls = [];
+  const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+
+  for (let iteration = 0; iteration < maxIterations; iteration++) {
+    const response = await client.messages.create({
+      model,
+      max_tokens: maxTokens,
+      system: SYSTEM_PROMPT,
+      tools: anthropicToolDefinitions,
+      messages,
+    });
+
+    if (response?.usage) {
+      usage.promptTokens += response.usage.input_tokens || 0;
+      usage.completionTokens += response.usage.output_tokens || 0;
+      usage.totalTokens = usage.promptTokens + usage.completionTokens;
+    }
+
+    const contentBlocks = response?.content;
+    if (!Array.isArray(contentBlocks) || contentBlocks.length === 0) {
+      throw new Error("Model returned an empty response.");
+    }
+
+    const toolUseBlocks = contentBlocks.filter(
+      (block) => block && block.type === "tool_use"
+    );
+
+    if (toolUseBlocks.length === 0) {
+      const replyText = contentBlocks
+        .filter((block) => block && block.type === "text" && typeof block.text === "string")
+        .map((block) => block.text)
+        .join("\n")
+        .trim();
+
+      return {
+        message:
+          replyText ||
+          "I'm sorry, I couldn't generate a response. Please try again.",
+        toolCalls,
+        usage,
+        provider: "anthropic",
+        model,
+        latencyMs: Date.now() - startedAt,
+      };
+    }
+
+    messages.push({ role: "assistant", content: contentBlocks });
+
+    const toolResultBlocks = [];
+    for (const block of toolUseBlocks) {
+      const toolName = block.name || "unknown_tool";
+      const rawArgs = block.input === undefined ? {} : block.input;
+
+      const { toolCallRecord, result } = await executeValidatedToolCall(
+        toolName,
+        rawArgs,
+        block.id,
+        toolRunner
+      );
+
+      toolCalls.push(toolCallRecord);
+      toolResultBlocks.push({
+        type: "tool_result",
+        tool_use_id: block.id,
+        content: result.output,
+        is_error: result.status === "error",
+      });
+    }
+
+    messages.push({ role: "user", content: toolResultBlocks });
+  }
+
+  return {
+    message:
+      "I wasn't able to finish resolving this automatically within the allowed reasoning steps. Please provide your name if you'd like me to escalate to a human agent.",
+    toolCalls,
+    usage,
+    provider: "anthropic",
+    model,
+    latencyMs: Date.now() - startedAt,
+    maxIterationsReached: true,
+  };
+}
+
+async function runAgentTurn(payload, deps = {}) {
+  const validated = validateChatPayload(payload);
+  if (validated.error) {
+    const err = new Error(validated.error);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const provider = resolveProvider(deps.provider);
+  const model = deps.model || getDefaultModel(provider);
+  const maxIterations = deps.maxIterations || MAX_AGENT_ITERATIONS;
+  const toolRunner = deps.executeTool || executeTool;
+  const startedAt = Date.now();
+
+  if (provider === "anthropic") {
+    const client = deps.client || getAnthropicClient();
+    const maxTokens =
+      deps.maxTokens ||
+      Number(process.env.ANTHROPIC_MAX_TOKENS) ||
+      DEFAULT_ANTHROPIC_MAX_TOKENS;
+
+    return runAnthropicTurn({
+      client,
+      model,
+      maxIterations,
+      maxTokens,
+      toolRunner,
+      history: validated.history,
+      message: validated.message,
+      startedAt,
+    });
+  }
+
+  const client = deps.client || getGroqClient();
+  return runGroqTurn({
+    client,
+    model,
+    maxIterations,
+    toolRunner,
+    history: validated.history,
+    message: validated.message,
+    startedAt,
+  });
 }
 
 exports.handler = async (event) => {
@@ -270,13 +486,27 @@ exports.handler = async (event) => {
   }
 
   if (method === "GET" && path.endsWith("/health")) {
+    let provider;
+    try {
+      provider = resolveProvider();
+    } catch (err) {
+      return {
+        statusCode: err?.statusCode || 400,
+        headers,
+        body: JSON.stringify({
+          error: err instanceof Error ? err.message : "Invalid LLM_PROVIDER.",
+        }),
+      };
+    }
+
     return {
       statusCode: 200,
       headers,
       body: JSON.stringify({
         status: "ok",
-        model: process.env.GROQ_MODEL || DEFAULT_MODEL,
-        configured: Boolean(process.env.GROQ_API_KEY),
+        provider,
+        model: getDefaultModel(provider),
+        configured: isProviderConfigured(provider),
         database: isSupabaseConfigured() ? "supabase" : "memory",
       }),
     };
@@ -409,8 +639,13 @@ exports.handler = async (event) => {
 
 exports.runAgentTurn = runAgentTurn;
 exports.validateChatPayload = validateChatPayload;
+exports.resolveProvider = resolveProvider;
+exports.getDefaultModel = getDefaultModel;
 exports.getHttpMethod = getHttpMethod;
 exports.buildHeaders = buildHeaders;
+exports.DEFAULT_PROVIDER = DEFAULT_PROVIDER;
+exports.DEFAULT_MODEL = DEFAULT_MODEL;
+exports.DEFAULT_ANTHROPIC_MODEL = DEFAULT_ANTHROPIC_MODEL;
 exports.MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH;
 exports.MAX_HISTORY_TURNS = MAX_HISTORY_TURNS;
 exports.MAX_AGENT_ITERATIONS = MAX_AGENT_ITERATIONS;

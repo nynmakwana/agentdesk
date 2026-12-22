@@ -17,5 +17,7 @@ new AgentdeskStack(app, "AgentdeskStack", {
     region: process.env.CDK_DEFAULT_REGION || "us-east-1",
   },
   allowedOrigins,
+  llmProvider: process.env.LLM_PROVIDER || "groq",
   groqModel: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
+  anthropicModel: process.env.ANTHROPIC_MODEL || "claude-sonnet-5-6",
 });

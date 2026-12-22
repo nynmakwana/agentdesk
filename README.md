@@ -11,13 +11,13 @@
 
 **Live Demo:** [https://agentdesk.amplify.app](https://agentdesk.amplify.app)
 
-AgentDesk is a full-stack AI customer support demo for **NAYAN's Project Retail** (a fictional demo e-commerce store). It executes multi-step tool calling server-side via Groq (`openai/gpt-oss-120b`) while keeping API credentials out of the browser and surfacing every tool call, latency metric, and token count in a live reasoning trace panel.
+AgentDesk is a full-stack AI customer support demo for **NAYAN's Project Retail** (a fictional demo e-commerce store). It executes multi-step tool calling server-side through a pluggable provider adapter defaulting to **Groq (`openai/gpt-oss-120b`)**, with optional **Anthropic Claude (`@anthropic-ai/sdk`)** support via `LLM_PROVIDER=anthropic`, while keeping API credentials out of the browser and surfacing every tool call, latency metric, and token count in a live reasoning trace panel.
 
 ---
 
 ## Key Features
 
-- **Server-side agent execution** — Groq API key stays strictly in Node/AWS Lambda (never bundled into client JavaScript)
+- **Server-side multi-provider execution** — pluggable Groq (default) and optional Anthropic Claude SDK (`@anthropic-ai/sdk`) adapter; API keys stay strictly in Node/AWS Lambda (never bundled into client JavaScript)
 - **Single source of truth** — local `npm run dev` runs the exact same Lambda handler (`infrastructure/lambda/index.js`) through a Vite middleware proxy
 - **Multi-turn conversation memory** — sends sanitized conversation history (up to 10 recent turns) so follow-up questions keep context
 - **Safe, bounded tool-calling loop** — capped at `MAX_AGENT_ITERATIONS` (default `5`), with strict input validation, safe JSON parsing, and unknown-tool fallbacks
@@ -40,7 +40,9 @@ flowchart LR
   UI -->|Local Dev: /api/chat| MW[Vite Dev Middleware]
   APIGW --> L[AWS Lambda: infrastructure/lambda/index.js]
   MW --> L
-  L <-->|Tool calling loop| G[Groq API - openai/gpt-oss-120b]
+  L <-->|Provider adapter: LLM_PROVIDER| P{Groq / Anthropic}
+  P -.->|default: groq| G[Groq API - openai/gpt-oss-120b]
+  P -.->|optional: anthropic| A[Anthropic Claude SDK - claude-sonnet-5-6]
   L --> T1[lookup_order]
   L --> T2[search_knowledge_base]
   L --> T3[escalate_to_human]
@@ -56,7 +58,7 @@ flowchart LR
 | Layer | Technology |
 | --- | --- |
 | Frontend | React 19, TypeScript 5.7, Tailwind CSS, Vite 6 |
-| AI Runtime | Groq SDK (`openai/gpt-oss-120b` default, configurable via `GROQ_MODEL`) |
+| AI Runtime | Pluggable adapter: Groq SDK (default, `GROQ_MODEL`) or Anthropic Claude SDK (`LLM_PROVIDER=anthropic`, `ANTHROPIC_MODEL`) |
 | Backend | Node.js 22 AWS Lambda (HTTP API v2 & REST API v1 compatible) |
 | Infrastructure | AWS CDK v2 (API Gateway HTTP API, Lambda, CloudWatch Logs) |
 | Testing | Vitest, React Testing Library, jsdom |
@@ -69,7 +71,8 @@ flowchart LR
 ### Prerequisites
 
 - **Node.js 20+** (22 recommended)
-- A **Groq API key** from [console.groq.com](https://console.groq.com)
+- A **Groq API key** from [console.groq.com](https://console.groq.com) *(default provider)*
+- *(Optional)* An **Anthropic API key** from [console.anthropic.com](https://console.anthropic.com) if switching to `LLM_PROVIDER=anthropic`
 
 ### Local Development
 
@@ -80,6 +83,10 @@ cd agentdesk
 npm install
 cp .env.example .env
 # Edit .env and set GROQ_API_KEY=your_key_here
+# Optional: switch to Anthropic Claude by setting:
+#   LLM_PROVIDER=anthropic
+#   ANTHROPIC_API_KEY=your_anthropic_key_here
+#   ANTHROPIC_MODEL=claude-sonnet-5-6
 
 npm run dev
 ```
@@ -117,8 +124,10 @@ Available demo order IDs: `ORD-001` (Shipped), `ORD-002` (Processing), `ORD-003`
 ```json
 {
   "status": "ok",
+  "provider": "groq",
   "model": "openai/gpt-oss-120b",
-  "configured": true
+  "configured": true,
+  "database": "supabase"
 }
 ```
 
@@ -152,6 +161,7 @@ Response (`200 OK`):
     }
   ],
   "usage": { "promptTokens": 420, "completionTokens": 68, "totalTokens": 488 },
+  "provider": "groq",
   "model": "openai/gpt-oss-120b",
   "latencyMs": 740
 }
@@ -189,6 +199,10 @@ npm install
 
 export GROQ_API_KEY="your_groq_api_key"
 export ALLOWED_ORIGIN="https://your-frontend-domain.com"
+# Optional: switch backend to Anthropic Claude
+# export LLM_PROVIDER="anthropic"
+# export ANTHROPIC_API_KEY="your_anthropic_api_key"
+# export ANTHROPIC_MODEL="claude-sonnet-5-6"
 
 npx cdk bootstrap   # first time per AWS account/region
 npm run deploy
@@ -214,7 +228,7 @@ agentdesk/
 │   ├── lambda/
 │   │   ├── index.js               # Hardened Lambda handler & agent loop
 │   │   ├── tools.js               # Orders, scored KB search, escalation tickets
-│   │   └── package.json           # Lambda runtime dependency (groq-sdk)
+│   │   └── package.json           # Lambda runtime deps (groq-sdk, @anthropic-ai/sdk)
 │   ├── cdk.json
 │   ├── package.json
 │   └── tsconfig.json

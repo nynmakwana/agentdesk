@@ -22,8 +22,11 @@ function localLambdaApiPlugin(serverEnv: Record<string, string>): Plugin {
       if (process.env.VITEST) return;
       // Keep server-side secrets strictly in Node process.env during local dev.
       for (const key of [
+        "LLM_PROVIDER",
         "GROQ_API_KEY",
         "GROQ_MODEL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_MODEL",
         "ALLOWED_ORIGIN",
         "MAX_AGENT_ITERATIONS",
         "SUPABASE_URL",
