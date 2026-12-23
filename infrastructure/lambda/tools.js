@@ -576,6 +576,39 @@ async function logToolAudit({ toolName, status, durationMs, input, output }) {
   }
 }
 
+async function listOrders(status) {
+  const filterStatus =
+    typeof status === "string" && status.trim() ? status.trim() : null;
+
+  if (!isSupabaseConfigured()) {
+    const all = Object.values(ORDERS);
+    return filterStatus
+      ? all.filter(
+          (order) => order.status.toLowerCase() === filterStatus.toLowerCase()
+        )
+      : all;
+  }
+
+  const query = filterStatus
+    ? `orders?status=ilike.${encodeURIComponent(
+        filterStatus
+      )}&select=order_id,customer_name,status,eta,item,carrier,tracking_number,total_cents,ordered_at&order=ordered_at.desc&limit=50`
+    : "orders?select=order_id,customer_name,status,eta,item,carrier,tracking_number,total_cents,ordered_at&order=ordered_at.desc&limit=50";
+
+  const rows = await supabaseRequest(query);
+  return (Array.isArray(rows) ? rows : []).map((row) => ({
+    orderId: row.order_id,
+    customerName: row.customer_name,
+    status: row.status,
+    eta: row.eta,
+    item: row.item,
+    carrier: row.carrier,
+    trackingNumber: row.tracking_number,
+    total: formatCents(row.total_cents),
+    orderedAt: row.ordered_at,
+  }));
+}
+
 async function listTickets() {
   if (!isSupabaseConfigured()) {
     return Array.from(tickets.values()).sort((a, b) =>
@@ -731,6 +764,7 @@ module.exports = {
   isSupabaseConfigured,
   buildSupabaseHeaders,
   lookup_order,
+  listOrders,
   search_knowledge_base,
   escalate_to_human,
   listTickets,

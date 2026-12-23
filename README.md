@@ -17,6 +17,8 @@ AgentDesk is a full-stack AI customer support demo for **NAYAN's Project Retail*
 
 ## Key Features
 
+- **Real-time SSE streaming (`POST /chat/stream`)** — streams live `tool_start`, `tool_done`, `token`, and `done` events over a Lambda Function URL (`RESPONSE_STREAM`) and Vite dev middleware, with seamless fallback to buffered `POST /chat`
+- **Read-only typed GraphQL API (`POST /graphql`)** — lightweight `graphql` endpoint exposing `order`, `orders`, `tickets`, and `kbArticles` with strict query length, depth, mutation, and introspection guards
 - **Server-side multi-provider execution** — pluggable Groq (default) and optional Anthropic Claude SDK (`@anthropic-ai/sdk`) adapter; API keys stay strictly in Node/AWS Lambda (never bundled into client JavaScript)
 - **Single source of truth** — local `npm run dev` runs the exact same Lambda handler (`infrastructure/lambda/index.js`) through a Vite middleware proxy
 - **Multi-turn conversation memory** — sends sanitized conversation history (up to 10 recent turns) so follow-up questions keep context
@@ -35,11 +37,15 @@ AgentDesk is a full-stack AI customer support demo for **NAYAN's Project Retail*
 
 ```mermaid
 flowchart LR
-  U[Customer Browser] -->|POST /chat + history| UI[React + TypeScript + Vite]
+  U[Customer Browser] -->|POST /chat or /graphql| UI[React + TypeScript + Vite]
+  U -.->|POST /chat/stream - SSE| SFU[Lambda Function URL - RESPONSE_STREAM]
   UI -->|Production: VITE_API_URL| APIGW[AWS API Gateway HTTP API v2]
-  UI -->|Local Dev: /api/chat| MW[Vite Dev Middleware]
+  UI -->|Local Dev: /api/*| MW[Vite Dev Middleware]
   APIGW --> L[AWS Lambda: infrastructure/lambda/index.js]
+  SFU --> SL[Streaming Lambda: index.streamHandler]
   MW --> L
+  MW --> SL
+  L --> GQL[Read-only GraphQL: graphql.js]
   L <-->|Provider adapter: LLM_PROVIDER| P{Groq / Anthropic}
   P -.->|default: groq| G[Groq API - openai/gpt-oss-120b]
   P -.->|optional: anthropic| A[Anthropic Claude SDK - claude-sonnet-5-6]
@@ -59,7 +65,7 @@ flowchart LR
 | --- | --- |
 | Frontend | React 19, TypeScript 5.7, Tailwind CSS, Vite 6 |
 | AI Runtime | Pluggable adapter: Groq SDK (default, `GROQ_MODEL`) or Anthropic Claude SDK (`LLM_PROVIDER=anthropic`, `ANTHROPIC_MODEL`) |
-| Backend | Node.js 24 AWS Lambda (HTTP API v2 & REST API v1 compatible) |
+| Backend | Node.js 24 AWS Lambda (HTTP API v2, REST API v1, `RESPONSE_STREAM` SSE, & read-only GraphQL) |
 | Infrastructure | AWS CDK v2 (API Gateway HTTP API, Lambda, CloudWatch Logs) |
 | Testing | Vitest, React Testing Library, jsdom |
 | CI | GitHub Actions (typecheck, tests, build for frontend & infra) |
@@ -172,6 +178,44 @@ Response (`200 OK`):
 ### `GET /tickets` & `PATCH /tickets/{ticketId}`
 
 Lists recent escalated tickets from `public.tickets` and transitions ticket status (`open`, `in_progress`, `resolved`, `closed`) for the Support Queue UI.
+
+### `POST /chat/stream` (Server-Sent Events)
+
+Accepts the same `{ message, history }` JSON payload as `POST /chat` and streams standard SSE frames (`data: <json>\n\n`, `Content-Type: text/event-stream`):
+
+- `tool_start`: `{ "type": "tool_start", "id": "...", "toolName": "lookup_order", "input": { "orderId": "ORD-001" } }`
+- `tool_done`: `{ "type": "tool_done", "id": "...", "toolName": "lookup_order", "output": "...", "status": "done", "durationMs": 42 }`
+- `token`: `{ "type": "token", "delta": "Your order " }`
+- `done`: `{ "type": "done", "message": "...", "toolCalls": [...], "usage": {...}, "provider": "groq", "model": "...", "latencyMs": 740 }`
+- `error`: `{ "type": "error", "error": "..." }`
+
+In production, set `VITE_STREAM_URL` to the CDK `StreamUrl` output (Lambda Function URL with `InvokeMode.RESPONSE_STREAM`). If unset or unavailable (`404`/`405`), the frontend automatically falls back to buffered `POST /chat`.
+
+### `POST /graphql` (Read-Only)
+
+Lightweight typed GraphQL endpoint (`graphql-js`) reusing existing Supabase/in-memory helpers with max query length (`2,000` chars), max depth (`4`), and mutation/introspection disabled:
+
+```graphql
+query GetOrder($id: ID!) {
+  order(orderId: $id) {
+    orderId
+    status
+    item
+    carrier
+    eta
+  }
+  tickets(status: "open") {
+    ticketId
+    priority
+    status
+  }
+  kbArticles(query: "broken item refund") {
+    id
+    title
+    sourceUrl
+  }
+}
+```
 
 ---
 

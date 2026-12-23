@@ -11,6 +11,7 @@ const {
   listTickets,
   updateTicketStatus,
 } = require("./tools");
+const { handleGraphQLRequest } = require("./graphql");
 
 const DEFAULT_PROVIDER = "groq";
 const SUPPORTED_PROVIDERS = ["groq", "anthropic"];
@@ -202,7 +203,24 @@ function validateChatPayload(payload) {
   };
 }
 
-async function executeValidatedToolCall(toolName, rawArgs, callId, toolRunner) {
+function emitEvent(onEvent, event) {
+  if (typeof onEvent === "function") {
+    onEvent(event);
+  }
+}
+
+function formatSseEvent(event) {
+  return `data: ${JSON.stringify(event)}\n\n`;
+}
+
+async function executeValidatedToolCall(
+  toolName,
+  rawArgs,
+  callId,
+  toolRunner,
+  onEvent
+) {
+  const id = callId || crypto.randomUUID();
   let parsedInput;
   let result;
 
@@ -216,10 +234,12 @@ async function executeValidatedToolCall(toolName, rawArgs, callId, toolRunner) {
     ) {
       throw new Error("Tool arguments must be a JSON object.");
     }
+    emitEvent(onEvent, { type: "tool_start", id, toolName, input: parsedInput });
     result = await toolRunner(toolName, parsedInput);
   } catch (parseErr) {
     parsedInput =
       typeof rawArgs === "string" ? { raw: rawArgs } : { raw: String(rawArgs) };
+    emitEvent(onEvent, { type: "tool_start", id, toolName, input: parsedInput });
     result = {
       output: JSON.stringify({
         error: `Invalid arguments for ${toolName}: ${
@@ -231,9 +251,18 @@ async function executeValidatedToolCall(toolName, rawArgs, callId, toolRunner) {
     };
   }
 
+  emitEvent(onEvent, {
+    type: "tool_done",
+    id,
+    toolName,
+    output: result.output,
+    status: result.status,
+    durationMs: result.durationMs,
+  });
+
   return {
     toolCallRecord: {
-      id: callId || crypto.randomUUID(),
+      id,
       toolName,
       input: parsedInput,
       output: result.output,
@@ -244,6 +273,62 @@ async function executeValidatedToolCall(toolName, rawArgs, callId, toolRunner) {
   };
 }
 
+async function consumeGroqStream(streamResponse, onEvent) {
+  let content = "";
+  const toolCallMap = new Map();
+  let usage = null;
+
+  for await (const chunk of streamResponse) {
+    if (chunk?.usage) {
+      usage = chunk.usage;
+    }
+
+    const delta = chunk?.choices?.[0]?.delta;
+    if (!delta) continue;
+
+    if (typeof delta.content === "string" && delta.content.length > 0) {
+      content += delta.content;
+      emitEvent(onEvent, { type: "token", delta: delta.content });
+    }
+
+    if (Array.isArray(delta.tool_calls)) {
+      for (const part of delta.tool_calls) {
+        const idx = typeof part?.index === "number" ? part.index : 0;
+        const existing = toolCallMap.get(idx) || {
+          id: "",
+          type: "function",
+          function: { name: "", arguments: "" },
+        };
+        if (part?.id) existing.id = part.id;
+        if (part?.type) existing.type = part.type;
+        if (part?.function?.name) {
+          existing.function.name += part.function.name;
+        }
+        if (part?.function?.arguments) {
+          existing.function.arguments += part.function.arguments;
+        }
+        toolCallMap.set(idx, existing);
+      }
+    }
+  }
+
+  const toolCalls = Array.from(toolCallMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, tc]) => ({
+      id: tc.id || crypto.randomUUID(),
+      type: tc.type || "function",
+      function: tc.function,
+    }));
+
+  const assistantMessage = {
+    role: "assistant",
+    content: content || null,
+    ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+  };
+
+  return { assistantMessage, usage, streamedTokens: content.length > 0 };
+}
+
 async function runGroqTurn({
   client,
   model,
@@ -252,6 +337,8 @@ async function runGroqTurn({
   history,
   message,
   startedAt,
+  onEvent,
+  useStream,
 }) {
   const messages = [
     { role: "system", content: SYSTEM_PROMPT },
@@ -263,20 +350,38 @@ async function runGroqTurn({
   const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 
   for (let iteration = 0; iteration < maxIterations; iteration++) {
-    const response = await client.chat.completions.create({
+    const requestParams = {
       model,
       messages,
       tools: toolDefinitions,
       tool_choice: "auto",
-    });
+      ...(useStream
+        ? { stream: true, stream_options: { include_usage: true } }
+        : {}),
+    };
 
-    if (response?.usage) {
-      usage.promptTokens += response.usage.prompt_tokens || 0;
-      usage.completionTokens += response.usage.completion_tokens || 0;
-      usage.totalTokens += response.usage.total_tokens || 0;
+    const response = await client.chat.completions.create(requestParams);
+
+    let assistantMessage;
+    let iterationUsage;
+    let streamedTokens = false;
+
+    if (response && typeof response[Symbol.asyncIterator] === "function") {
+      const consumed = await consumeGroqStream(response, onEvent);
+      assistantMessage = consumed.assistantMessage;
+      iterationUsage = consumed.usage;
+      streamedTokens = consumed.streamedTokens;
+    } else {
+      iterationUsage = response?.usage;
+      assistantMessage = response?.choices?.[0]?.message;
     }
 
-    const assistantMessage = response?.choices?.[0]?.message;
+    if (iterationUsage) {
+      usage.promptTokens += iterationUsage.prompt_tokens || 0;
+      usage.completionTokens += iterationUsage.completion_tokens || 0;
+      usage.totalTokens += iterationUsage.total_tokens || 0;
+    }
+
     if (!assistantMessage) {
       throw new Error("Model returned an empty response.");
     }
@@ -287,16 +392,22 @@ async function runGroqTurn({
       !Array.isArray(assistantMessage.tool_calls) ||
       assistantMessage.tool_calls.length === 0
     ) {
-      return {
-        message:
-          assistantMessage.content ||
-          "I'm sorry, I couldn't generate a response. Please try again.",
+      const finalText =
+        assistantMessage.content ||
+        "I'm sorry, I couldn't generate a response. Please try again.";
+      if (onEvent && !streamedTokens && finalText) {
+        emitEvent(onEvent, { type: "token", delta: finalText });
+      }
+      const finalResult = {
+        message: finalText,
         toolCalls,
         usage,
         provider: "groq",
         model,
         latencyMs: Date.now() - startedAt,
       };
+      emitEvent(onEvent, { type: "done", ...finalResult });
+      return finalResult;
     }
 
     for (const toolCall of assistantMessage.tool_calls) {
@@ -307,7 +418,8 @@ async function runGroqTurn({
         toolName,
         rawArgs,
         toolCall?.id,
-        toolRunner
+        toolRunner,
+        onEvent
       );
 
       toolCalls.push(toolCallRecord);
@@ -319,7 +431,7 @@ async function runGroqTurn({
     }
   }
 
-  return {
+  const maxIterResult = {
     message:
       "I wasn't able to finish resolving this automatically within the allowed reasoning steps. Please provide your name if you'd like me to escalate to a human agent.",
     toolCalls,
@@ -329,6 +441,8 @@ async function runGroqTurn({
     latencyMs: Date.now() - startedAt,
     maxIterationsReached: true,
   };
+  emitEvent(onEvent, { type: "done", ...maxIterResult });
+  return maxIterResult;
 }
 
 async function runAnthropicTurn({
@@ -340,6 +454,7 @@ async function runAnthropicTurn({
   history,
   message,
   startedAt,
+  onEvent,
 }) {
   const messages = [
     ...history,
@@ -380,16 +495,22 @@ async function runAnthropicTurn({
         .join("\n")
         .trim();
 
-      return {
-        message:
-          replyText ||
-          "I'm sorry, I couldn't generate a response. Please try again.",
+      const finalText =
+        replyText ||
+        "I'm sorry, I couldn't generate a response. Please try again.";
+      if (onEvent && finalText) {
+        emitEvent(onEvent, { type: "token", delta: finalText });
+      }
+      const finalResult = {
+        message: finalText,
         toolCalls,
         usage,
         provider: "anthropic",
         model,
         latencyMs: Date.now() - startedAt,
       };
+      emitEvent(onEvent, { type: "done", ...finalResult });
+      return finalResult;
     }
 
     messages.push({ role: "assistant", content: contentBlocks });
@@ -403,7 +524,8 @@ async function runAnthropicTurn({
         toolName,
         rawArgs,
         block.id,
-        toolRunner
+        toolRunner,
+        onEvent
       );
 
       toolCalls.push(toolCallRecord);
@@ -418,7 +540,7 @@ async function runAnthropicTurn({
     messages.push({ role: "user", content: toolResultBlocks });
   }
 
-  return {
+  const maxIterResult = {
     message:
       "I wasn't able to finish resolving this automatically within the allowed reasoning steps. Please provide your name if you'd like me to escalate to a human agent.",
     toolCalls,
@@ -428,6 +550,8 @@ async function runAnthropicTurn({
     latencyMs: Date.now() - startedAt,
     maxIterationsReached: true,
   };
+  emitEvent(onEvent, { type: "done", ...maxIterResult });
+  return maxIterResult;
 }
 
 async function runAgentTurn(payload, deps = {}) {
@@ -442,6 +566,8 @@ async function runAgentTurn(payload, deps = {}) {
   const model = deps.model || getDefaultModel(provider);
   const maxIterations = deps.maxIterations || MAX_AGENT_ITERATIONS;
   const toolRunner = deps.executeTool || executeTool;
+  const onEvent = typeof deps.onEvent === "function" ? deps.onEvent : null;
+  const useStream = Boolean(deps.stream || onEvent);
   const startedAt = Date.now();
 
   if (provider === "anthropic") {
@@ -460,6 +586,7 @@ async function runAgentTurn(payload, deps = {}) {
       history: validated.history,
       message: validated.message,
       startedAt,
+      onEvent,
     });
   }
 
@@ -472,6 +599,8 @@ async function runAgentTurn(payload, deps = {}) {
     history: validated.history,
     message: validated.message,
     startedAt,
+    onEvent,
+    useStream,
   });
 }
 
@@ -585,6 +714,58 @@ exports.handler = async (event) => {
     }
   }
 
+  if (method === "POST" && path.endsWith("/graphql")) {
+    let gqlPayload;
+    try {
+      gqlPayload = parseJsonBody(event);
+    } catch {
+      return {
+        statusCode: 400,
+        headers,
+        body: JSON.stringify({
+          errors: [{ message: "Request body must be valid JSON." }],
+        }),
+      };
+    }
+
+    try {
+      const gqlRes = await handleGraphQLRequest(gqlPayload);
+      return {
+        statusCode: gqlRes.statusCode,
+        headers,
+        body: JSON.stringify(gqlRes.body),
+      };
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          path,
+          message: error instanceof Error ? error.message : String(error),
+        })
+      );
+      return {
+        statusCode: 500,
+        headers,
+        body: JSON.stringify({
+          errors: [{ message: "An unexpected GraphQL error occurred." }],
+        }),
+      };
+    }
+  }
+
+  if (method === "POST" && path.endsWith("/chat/stream")) {
+    const chunks = [];
+    const meta = await handleStreamRequest(event, (chunk) => chunks.push(chunk));
+    return {
+      statusCode: meta.statusCode,
+      headers: {
+        ...headers,
+        ...meta.headers,
+      },
+      body: chunks.join(""),
+    };
+  }
+
   if (method !== "POST") {
     return {
       statusCode: 405,
@@ -637,6 +818,119 @@ exports.handler = async (event) => {
   }
 };
 
+async function handleStreamRequest(event, writeChunk, deps = {}) {
+  const method = getHttpMethod(event);
+  const path = getRequestPath(event);
+  const sseHeaders = {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+  };
+
+  if (method === "OPTIONS") {
+    return { statusCode: 204, headers: {} };
+  }
+
+  if (method !== "POST") {
+    writeChunk(
+      formatSseEvent({
+        type: "error",
+        error: `Method ${method || "UNKNOWN"} not allowed.`,
+      })
+    );
+    return { statusCode: 405, headers: sseHeaders };
+  }
+
+  let payload;
+  try {
+    payload = parseJsonBody(event);
+  } catch {
+    writeChunk(
+      formatSseEvent({
+        type: "error",
+        error: "Request body must be valid JSON.",
+      })
+    );
+    return { statusCode: 400, headers: sseHeaders };
+  }
+
+  const validated = validateChatPayload(payload);
+  if (validated.error) {
+    writeChunk(formatSseEvent({ type: "error", error: validated.error }));
+    return { statusCode: 400, headers: sseHeaders };
+  }
+
+  try {
+    await runAgentTurn(payload, {
+      ...deps,
+      stream: true,
+      onEvent: (ev) => writeChunk(formatSseEvent(ev)),
+    });
+    return { statusCode: 200, headers: sseHeaders };
+  } catch (error) {
+    const statusCode = error?.statusCode || 500;
+    console.error(
+      JSON.stringify({
+        level: "error",
+        path,
+        statusCode,
+        message: error instanceof Error ? error.message : String(error),
+      })
+    );
+    const safeMessage =
+      statusCode >= 500 && statusCode !== 503
+        ? "An unexpected server error occurred. Please try again."
+        : error instanceof Error
+        ? error.message
+        : "Request failed.";
+    writeChunk(formatSseEvent({ type: "error", error: safeMessage }));
+    return { statusCode, headers: sseHeaders };
+  }
+}
+
+const rawAwsLambda = globalThis.awslambda;
+const streamHandler =
+  rawAwsLambda && typeof rawAwsLambda.streamifyResponse === "function"
+    ? rawAwsLambda.streamifyResponse(async (event, responseStream) => {
+        const sseHeaders = {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        };
+        // Note: Lambda Function URL handles CORS headers when configured in CDK.
+        const httpStream = rawAwsLambda.HttpResponseStream.from(responseStream, {
+          statusCode: 200,
+          headers: sseHeaders,
+        });
+        try {
+          await handleStreamRequest(event, (chunk) => httpStream.write(chunk));
+        } finally {
+          httpStream.end();
+        }
+      })
+    : async (event, responseStream) => {
+        const chunks = [];
+        const writer =
+          responseStream && typeof responseStream.write === "function"
+            ? (chunk) => responseStream.write(chunk)
+            : (chunk) => chunks.push(chunk);
+        const meta = await handleStreamRequest(event, writer);
+        if (responseStream && typeof responseStream.end === "function") {
+          responseStream.end();
+        }
+        return {
+          statusCode: meta.statusCode,
+          headers: {
+            ...buildHeaders(event?.headers?.origin || event?.headers?.Origin),
+            ...meta.headers,
+          },
+          body: chunks.join(""),
+        };
+      };
+
+exports.streamHandler = streamHandler;
+exports.handleStreamRequest = handleStreamRequest;
+exports.formatSseEvent = formatSseEvent;
 exports.runAgentTurn = runAgentTurn;
 exports.validateChatPayload = validateChatPayload;
 exports.resolveProvider = resolveProvider;

@@ -104,6 +104,51 @@ export class AgentdeskStack extends cdk.Stack {
       integration: lambdaIntegration,
     });
 
+    httpApi.addRoutes({
+      path: "/graphql",
+      methods: [apigatewayv2.HttpMethod.POST],
+      integration: lambdaIntegration,
+    });
+
+    // Separate streaming Lambda exposed via Function URL with RESPONSE_STREAM invoke mode.
+    const streamLogGroup = new logs.LogGroup(this, "AgentStreamLogGroup", {
+      retention: logs.RetentionDays.TWO_WEEKS,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
+    const agentStreamHandler = new lambda.Function(this, "AgentStreamHandler", {
+      runtime: lambda.Runtime.NODEJS_24_X,
+      handler: "index.streamHandler",
+      code: lambda.Code.fromAsset(path.join(__dirname, "../lambda")),
+      timeout: cdk.Duration.seconds(60),
+      memorySize: 256,
+      logGroup: streamLogGroup,
+      environment: {
+        LLM_PROVIDER: llmProvider,
+        GROQ_API_KEY: groqApiKey,
+        GROQ_MODEL: groqModel,
+        ANTHROPIC_API_KEY: anthropicApiKey,
+        ANTHROPIC_MODEL: anthropicModel,
+        ALLOWED_ORIGIN: allowedOrigins.join(","),
+        MAX_AGENT_ITERATIONS: "5",
+        SUPABASE_URL: process.env.SUPABASE_URL || "",
+        SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY || "",
+      },
+      description:
+        "AgentDesk real-time SSE streaming Lambda (RESPONSE_STREAM Function URL)",
+    });
+
+    const streamFunctionUrl = agentStreamHandler.addFunctionUrl({
+      authType: lambda.FunctionUrlAuthType.NONE,
+      invokeMode: lambda.InvokeMode.RESPONSE_STREAM,
+      cors: {
+        allowedOrigins,
+        allowedMethods: [lambda.HttpMethod.POST],
+        allowedHeaders: ["Content-Type"],
+        maxAge: cdk.Duration.hours(1),
+      },
+    });
+
     // Apply conservative default throttling to protect API credits.
     const defaultStage = httpApi.defaultStage?.node
       .defaultChild as apigatewayv2.CfnStage | undefined;
@@ -129,6 +174,16 @@ export class AgentdeskStack extends cdk.Stack {
     new cdk.CfnOutput(this, "HealthEndpoint", {
       value: `${this.apiUrl}health`,
       description: "GET health check endpoint",
+    });
+
+    new cdk.CfnOutput(this, "GraphqlEndpoint", {
+      value: `${this.apiUrl}graphql`,
+      description: "POST read-only GraphQL endpoint",
+    });
+
+    new cdk.CfnOutput(this, "StreamUrl", {
+      value: streamFunctionUrl.url,
+      description: "POST SSE streaming Function URL (set as VITE_STREAM_URL)",
     });
   }
 }

@@ -521,3 +521,195 @@ describe("Anthropic Claude provider adapter", () => {
     expect(JSON.parse(healthRes.body).error).toMatch(/Unsupported LLM_PROVIDER/i);
   });
 });
+
+describe("Real-time SSE streaming", () => {
+  it("emits tool_start, tool_done, token, and done events in order with streamed Groq chunks", async () => {
+    async function* makeToolStream() {
+      yield {
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_stream_1",
+                  type: "function",
+                  function: { name: "lookup_", arguments: '{"order' },
+                },
+              ],
+            },
+          },
+        ],
+      };
+      yield {
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  function: { name: "order", arguments: 'Id":"ORD-001"}' },
+                },
+              ],
+            },
+          },
+        ],
+      };
+      yield {
+        usage: { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 },
+      };
+    }
+
+    async function* makeTextStream() {
+      yield { choices: [{ delta: { content: "Your order " } }] };
+      yield { choices: [{ delta: { content: "has shipped." } }] };
+      yield {
+        usage: { prompt_tokens: 60, completion_tokens: 5, total_tokens: 65 },
+      };
+    }
+
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce(makeToolStream())
+      .mockResolvedValueOnce(makeTextStream());
+
+    const events: Array<{ type: string; [key: string]: unknown }> = [];
+    const result = await lambda.runAgentTurn(
+      { message: "Where is ORD-001?", history: [] },
+      {
+        client: { chat: { completions: { create } } },
+        stream: true,
+        onEvent: (ev: { type: string; [key: string]: unknown }) => events.push(ev),
+      }
+    );
+
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[0][0].stream).toBe(true);
+    expect(events.map((e) => e.type)).toEqual([
+      "tool_start",
+      "tool_done",
+      "token",
+      "token",
+      "done",
+    ]);
+    expect(events[0]).toMatchObject({
+      type: "tool_start",
+      id: "call_stream_1",
+      toolName: "lookup_order",
+      input: { orderId: "ORD-001" },
+    });
+    expect(events[1]).toMatchObject({
+      type: "tool_done",
+      id: "call_stream_1",
+      status: "done",
+    });
+    expect(events[2]).toEqual({ type: "token", delta: "Your order " });
+    expect(events[3]).toEqual({ type: "token", delta: "has shipped." });
+    expect(result.message).toBe("Your order has shipped.");
+    expect(result.usage.totalTokens).toBe(115);
+  });
+
+  it("formats SSE frames cleanly via handleStreamRequest and streamHandler fallback", async () => {
+    const chunks: string[] = [];
+    const meta = await lambda.handleStreamRequest(
+      {
+        httpMethod: "POST",
+        path: "/chat/stream",
+        body: JSON.stringify({ message: "   " }),
+      },
+      (chunk: string) => chunks.push(chunk)
+    );
+    expect(meta.statusCode).toBe(400);
+    expect(meta.headers["Content-Type"]).toBe("text/event-stream");
+    expect(chunks[0]).toMatch(/^data: \{.*"type":"error".*\}\n\n$/);
+
+    const optionsRes = await lambda.streamHandler({
+      httpMethod: "OPTIONS",
+      path: "/chat/stream",
+    });
+    expect(optionsRes.statusCode).toBe(204);
+  });
+});
+
+describe("Read-only GraphQL endpoint (POST /graphql)", () => {
+  it("resolves order, orders, tickets, and kbArticles queries", async () => {
+    await tools.escalate_to_human("Shipping delay", "GraphQL Tester", "ORD-004");
+
+    const orderRes = await lambda.handler({
+      requestContext: { http: { method: "POST" } },
+      rawPath: "/graphql",
+      body: JSON.stringify({
+        query: `query($id: ID!) { order(orderId: $id) { orderId status item carrier } }`,
+        variables: { id: "ORD-001" },
+      }),
+    });
+    expect(orderRes.statusCode).toBe(200);
+    expect(JSON.parse(orderRes.body).data.order).toMatchObject({
+      orderId: "ORD-001",
+      status: "Shipped",
+      carrier: "UPS",
+    });
+
+    const missingOrder = await lambda.handler({
+      requestContext: { http: { method: "POST" } },
+      rawPath: "/graphql",
+      body: JSON.stringify({
+        query: `{ order(orderId: "ORD-999") { orderId } }`,
+      }),
+    });
+    expect(missingOrder.statusCode).toBe(200);
+    expect(JSON.parse(missingOrder.body).data.order).toBeNull();
+
+    const listRes = await lambda.handler({
+      requestContext: { http: { method: "POST" } },
+      rawPath: "/graphql",
+      body: JSON.stringify({
+        query: `{
+          orders(status: "Shipped") { orderId status }
+          tickets(status: "open") { ticketId customerName status }
+          kbArticles(query: "broken refund") { id title sourceUrl }
+        }`,
+      }),
+    });
+    expect(listRes.statusCode).toBe(200);
+    const data = JSON.parse(listRes.body).data;
+    expect(data.orders.length).toBeGreaterThanOrEqual(1);
+    expect(data.orders.every((o: { status: string }) => o.status === "Shipped")).toBe(true);
+    expect(data.tickets.some((t: { customerName: string }) => t.customerName === "GraphQL Tester")).toBe(true);
+    expect(data.kbArticles.length).toBeGreaterThanOrEqual(1);
+    expect(data.kbArticles.map((a: { id: string }) => a.id)).toContain("KB-105");
+    expect(data.kbArticles.map((a: { id: string }) => a.id)).toContain("KB-101");
+  });
+
+  it("rejects mutations, introspection, invalid syntax, and oversized queries", async () => {
+    const mutationRes = await lambda.handler({
+      requestContext: { http: { method: "POST" } },
+      rawPath: "/graphql",
+      body: JSON.stringify({ query: `mutation { __typename }` }),
+    });
+    expect(mutationRes.statusCode).toBe(400);
+    expect(JSON.parse(mutationRes.body).errors[0].message).toMatch(/read-only/i);
+
+    const introspectionRes = await lambda.handler({
+      requestContext: { http: { method: "POST" } },
+      rawPath: "/graphql",
+      body: JSON.stringify({ query: `{ __schema { types { name } } }` }),
+    });
+    expect(introspectionRes.statusCode).toBe(400);
+
+    const oversizedRes = await lambda.handler({
+      requestContext: { http: { method: "POST" } },
+      rawPath: "/graphql",
+      body: JSON.stringify({ query: `{ ${"a".repeat(2100)} }` }),
+    });
+    expect(oversizedRes.statusCode).toBe(400);
+    expect(JSON.parse(oversizedRes.body).errors[0].message).toMatch(/maximum length/i);
+
+    const badSyntaxRes = await lambda.handler({
+      requestContext: { http: { method: "POST" } },
+      rawPath: "/graphql",
+      body: JSON.stringify({ query: `{ order( ` }),
+    });
+    expect(badSyntaxRes.statusCode).toBe(400);
+  });
+});

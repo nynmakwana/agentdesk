@@ -36,6 +36,33 @@ export interface AgentResponse {
   maxIterationsReached?: boolean;
 }
 
+export type StreamEvent =
+  | {
+      type: "tool_start";
+      id: string;
+      toolName: string;
+      input: Record<string, unknown>;
+    }
+  | {
+      type: "tool_done";
+      id: string;
+      toolName: string;
+      output: string;
+      status: "done" | "error";
+      durationMs?: number;
+    }
+  | {
+      type: "token";
+      delta: string;
+    }
+  | ({
+      type: "done";
+    } & AgentResponse)
+  | {
+      type: "error";
+      error: string;
+    };
+
 export type TicketStatus = "open" | "in_progress" | "resolved" | "closed";
 
 export interface SupportTicket {

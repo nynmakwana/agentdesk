@@ -1,6 +1,16 @@
 import { useState, useRef, useEffect, KeyboardEvent } from "react";
-import { ConversationMessage, Message, TokenUsage, ToolCall } from "../types";
-import { sendChatMessage } from "../agent/client";
+import {
+  ConversationMessage,
+  Message,
+  StreamEvent,
+  TokenUsage,
+  ToolCall,
+} from "../types";
+import {
+  sendChatMessage,
+  sendChatMessageStream,
+  StreamUnavailableError,
+} from "../agent/client";
 import ToolTrace, { TraceTurn } from "./ToolTrace";
 import TicketQueue from "./TicketQueue";
 import MessageContent from "./MessageContent";
@@ -32,6 +42,7 @@ export default function Chat() {
   const [messages, setMessages] = useState<Message[]>(() => [createWelcomeMessage()]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  const [hasStreamedToken, setHasStreamedToken] = useState(false);
   const [traceTurns, setTraceTurns] = useState<TraceTurn[]>([]);
   const [lastError, setLastError] = useState<string | null>(null);
   const [failedRequest, setFailedRequest] = useState<{
@@ -84,27 +95,154 @@ export default function Chat() {
     }
 
     setIsLoading(true);
+    setHasStreamedToken(false);
     setLastError(null);
     setFailedRequest(null);
 
+    const turnId = createId();
+    const assistantId = createId();
+    let assistantBubbleAdded = false;
+    let traceTurnAdded = false;
+
+    const ensureTraceTurn = () => {
+      if (traceTurnAdded) return;
+      traceTurnAdded = true;
+      setTraceTurns((prev) => [
+        ...prev,
+        { id: turnId, prompt: trimmed, toolCalls: [] },
+      ]);
+    };
+
+    const handleStreamEvent = (event: StreamEvent) => {
+      if (event.type === "tool_start") {
+        ensureTraceTurn();
+        const runningCall: ToolCall = {
+          id: event.id,
+          turnId,
+          toolName: event.toolName,
+          input: event.input,
+          output: "",
+          status: "running",
+        };
+        setTraceTurns((prev) =>
+          prev.map((turn) =>
+            turn.id === turnId
+              ? {
+                  ...turn,
+                  toolCalls: turn.toolCalls.some((tc) => tc.id === event.id)
+                    ? turn.toolCalls.map((tc) =>
+                        tc.id === event.id ? runningCall : tc
+                      )
+                    : [...turn.toolCalls, runningCall],
+                }
+              : turn
+          )
+        );
+      } else if (event.type === "tool_done") {
+        ensureTraceTurn();
+        setTraceTurns((prev) =>
+          prev.map((turn) =>
+            turn.id === turnId
+              ? {
+                  ...turn,
+                  toolCalls: turn.toolCalls.some((tc) => tc.id === event.id)
+                    ? turn.toolCalls.map((tc) =>
+                        tc.id === event.id
+                          ? {
+                              ...tc,
+                              output: event.output,
+                              status: event.status,
+                              durationMs: event.durationMs,
+                            }
+                          : tc
+                      )
+                    : [
+                        ...turn.toolCalls,
+                        {
+                          id: event.id,
+                          turnId,
+                          toolName: event.toolName,
+                          input: {},
+                          output: event.output,
+                          status: event.status,
+                          durationMs: event.durationMs,
+                        },
+                      ],
+                }
+              : turn
+          )
+        );
+        if (event.toolName === "escalate_to_human" && event.status === "done") {
+          setTicketRefreshToken((n) => n + 1);
+        }
+      } else if (event.type === "token" && event.delta) {
+        setHasStreamedToken(true);
+        if (!assistantBubbleAdded) {
+          assistantBubbleAdded = true;
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: assistantId,
+              role: "assistant",
+              content: event.delta,
+              timestamp: new Date(),
+            },
+          ]);
+        } else {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? { ...m, content: m.content + event.delta }
+                : m
+            )
+          );
+        }
+      }
+    };
+
     try {
-      const response = await sendChatMessage({
-        message: trimmed,
-        history,
-        signal: controller.signal,
-      });
+      let response;
+      let usedStream = false;
 
-      const turnId = createId();
-      const assistantMessage: Message = {
-        id: createId(),
-        role: "assistant",
-        content: response.message,
-        timestamp: new Date(),
-      };
+      try {
+        response = await sendChatMessageStream({
+          message: trimmed,
+          history,
+          signal: controller.signal,
+          onEvent: handleStreamEvent,
+        });
+        usedStream = true;
+      } catch (streamErr) {
+        if (!(streamErr instanceof StreamUnavailableError)) {
+          throw streamErr;
+        }
+        // Seamless fallback to buffered POST /chat when streaming isn't available.
+        response = await sendChatMessage({
+          message: trimmed,
+          history,
+          signal: controller.signal,
+        });
+      }
 
-      setMessages((prev) => [...prev, assistantMessage]);
+      if (assistantBubbleAdded) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantId ? { ...m, content: response.message } : m
+          )
+        );
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: assistantId,
+            role: "assistant",
+            content: response.message,
+            timestamp: new Date(),
+          },
+        ]);
+      }
 
-      if (response.toolCalls.length > 0) {
+      if (response.toolCalls.length > 0 && (!usedStream || !traceTurnAdded)) {
         const enrichedCalls: ToolCall[] = response.toolCalls.map((call) => ({
           ...call,
           turnId,
@@ -134,6 +272,9 @@ export default function Chat() {
         setActiveModel(response.model);
       }
     } catch (err) {
+      if (assistantBubbleAdded) {
+        setMessages((prev) => prev.filter((m) => m.id !== assistantId));
+      }
       if (controller.signal.aborted && err instanceof Error && err.message === "Request was cancelled.") {
         return;
       }
@@ -144,6 +285,7 @@ export default function Chat() {
       if (abortRef.current === controller) {
         abortRef.current = null;
         setIsLoading(false);
+        setHasStreamedToken(false);
       }
     }
   };
@@ -172,6 +314,7 @@ export default function Chat() {
     setMessages([createWelcomeMessage()]);
     setInput("");
     setIsLoading(false);
+    setHasStreamedToken(false);
     setTraceTurns([]);
     setLastError(null);
     setFailedRequest(null);
@@ -289,8 +432,8 @@ export default function Chat() {
             </div>
           )}
 
-          {/* Loading indicator */}
-          {isLoading && (
+          {/* Loading indicator (hidden once streamed tokens start rendering) */}
+          {isLoading && !hasStreamedToken && (
             <div className="flex justify-start" role="status" aria-label="Agent is thinking">
               <div className="bg-white border border-gray-200 rounded-2xl rounded-bl-sm px-4 py-2.5 shadow-sm">
                 <div className="flex gap-1 items-center h-4">

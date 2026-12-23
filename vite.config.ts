@@ -37,19 +37,29 @@ function localLambdaApiPlugin(serverEnv: Record<string, string>): Plugin {
         }
       }
 
-      const { handler } = require("./infrastructure/lambda/index.js") as {
+      const { handler, handleStreamRequest } = require("./infrastructure/lambda/index.js") as {
         handler: (event: Record<string, unknown>) => Promise<{
           statusCode: number;
           headers: Record<string, string>;
           body: string;
         }>;
+        handleStreamRequest: (
+          event: Record<string, unknown>,
+          writeChunk: (chunk: string) => void
+        ) => Promise<{
+          statusCode: number;
+          headers: Record<string, string>;
+        }>;
       };
 
       server.middlewares.use(async (req: IncomingMessage, res: ServerResponse, next) => {
         const url = req.url?.split("?")[0] || "";
+        const isStreamRoute = url === "/api/chat/stream";
         const isApiRoute =
+          isStreamRoute ||
           url === "/api/chat" ||
           url === "/api/health" ||
+          url === "/api/graphql" ||
           url === "/api/tickets" ||
           url.startsWith("/api/tickets/");
         if (!isApiRoute) {
@@ -62,12 +72,35 @@ function localLambdaApiPlugin(serverEnv: Record<string, string>): Plugin {
             req.method === "POST" || req.method === "PATCH"
               ? await readBody(req)
               : "";
-          const result = await handler({
+          const event = {
             httpMethod: req.method || "GET",
             path: url.replace(/^\/api/, ""),
             headers: req.headers,
             body,
-          });
+          };
+
+          if (isStreamRoute) {
+            if (req.method === "OPTIONS") {
+              res.statusCode = 204;
+              res.end();
+              return;
+            }
+            res.statusCode = 200;
+            res.setHeader("Content-Type", "text/event-stream");
+            res.setHeader("Cache-Control", "no-cache");
+            res.setHeader("Connection", "keep-alive");
+            res.setHeader("X-Accel-Buffering", "no");
+            if (typeof res.flushHeaders === "function") {
+              res.flushHeaders();
+            }
+            await handleStreamRequest(event, (chunk: string) => {
+              res.write(chunk);
+            });
+            res.end();
+            return;
+          }
+
+          const result = await handler(event);
 
           res.statusCode = result.statusCode;
           for (const [header, value] of Object.entries(result.headers || {})) {
