@@ -5,7 +5,7 @@ interface Props {
 }
 
 const INLINE_PATTERN =
-  /(\*\*[^*]+\*\*|\*[^*\n]+\*|`[^`\n]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g;
+  /(\*\*[^*]+\*\*|\*[^*\n]+\*|`[^`\n]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|<https?:\/\/[^\s>]+>)/g;
 
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
   const parts: ReactNode[] = [];
@@ -42,6 +42,19 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
         >
           {token.slice(1, -1)}
         </code>
+      );
+    } else if (token.startsWith("<") && token.endsWith(">")) {
+      const url = token.slice(1, -1);
+      parts.push(
+        <a
+          key={key}
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-blue-600 underline hover:text-blue-800 break-all"
+        >
+          {url}
+        </a>
       );
     } else if (token.startsWith("[")) {
       const linkMatch = /^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(token);

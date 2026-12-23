@@ -19,9 +19,24 @@ describe("MessageContent", () => {
     expect(screen.getAllByRole("listitem")).toHaveLength(2);
   });
 
+  it("renders angle-bracket http(s) autolinks safely", () => {
+    render(
+      <MessageContent content="Track at <https://www.ups.com/track?tracknum=1Z999>." />
+    );
+
+    const link = screen.getByRole("link", {
+      name: "https://www.ups.com/track?tracknum=1Z999",
+    });
+    expect(link).toHaveAttribute(
+      "href",
+      "https://www.ups.com/track?tracknum=1Z999"
+    );
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
   it("does not execute raw HTML or javascript links", () => {
     const { container } = render(
-      <MessageContent content={`<script>alert(1)</script> [bad](javascript:alert(1))`} />
+      <MessageContent content={`<script>alert(1)</script> [bad](javascript:alert(1)) <javascript:alert(1)>`} />
     );
 
     expect(container.querySelector("script")).toBeNull();
